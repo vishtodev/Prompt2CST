@@ -266,6 +266,9 @@ def execute_project(
             f"OPENEMS_DISK_PREFLIGHT_FAILED: {free_bytes} bytes free; "
             f"{required} required for {'far-field' if project.nf2ff else 'port'} run"
         )
+    result_path = root / "results.json"
+    if result_path.is_file():
+        result_path.unlink()
     run_started_ns = time.time_ns()
     log_path = root / "solver.log"
     with log_path.open("wb") as log_file:
