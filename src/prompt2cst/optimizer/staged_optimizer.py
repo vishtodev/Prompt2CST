@@ -10,6 +10,7 @@ Stages:
 from __future__ import annotations
 
 import logging
+import math
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any, Callable
@@ -142,8 +143,11 @@ class StagedOptimizer:
             stage_result = self.run_stage(stage, active_cost, current_params)
             self.stage_results.append(stage_result)
 
-            # Update params for next stage
-            current_params.update(stage_result.result.best_params)
+            # Update params for next stage only if candidate is feasible and finite
+            if math.isfinite(stage_result.result.best_cost) and stage_result.result.best_cost < 10_000.0:
+                current_params.update(stage_result.result.best_params)
+            else:
+                logger.warning("Stage %s produced no feasible candidate; preserving previous parameters", stage)
             if stage_completed:
                 stage_completed(stage, current_params)
 

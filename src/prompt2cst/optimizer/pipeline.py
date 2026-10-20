@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -20,7 +21,7 @@ from .checkpoint import CheckpointData, CheckpointManager
 from .history import IterationHistory
 from .parameter_meta import ParameterMeta, ParameterRole, build_parameter_metadata
 from .runner import CSTRunnerBase, DryRunRunner, MockCSTRunner
-from .schema import OptimizationGoalSchema, impedance_error, s11_from_impedance
+from .schema import OptimizationGoalSchema, compute_normalized_metric, impedance_error, normalized_impedance_error, s11_from_impedance
 from .sensitivity import SensitivityAnalyzer
 from .staged_optimizer import StagedOptimizer
 from .supervisor import OptimizationSupervisor, classify_failure
@@ -84,6 +85,9 @@ class OptimizationPipeline:
         self._current_stage = "initial"
         self.supervisor = OptimizationSupervisor()
         self._eval_count = 0
+        self.infeasible_candidates: list[dict[str, Any]] = []
+        self.resonance_tolerance_ghz = 0.010
+        self.impedance_tolerance_ohm = 15.0
 
     def _save_checkpoint(
         self,
@@ -134,14 +138,18 @@ class OptimizationPipeline:
     ) -> dict[str, Any]:
         """Pre-simulation geometry validation.
 
-        Checks for physically impossible dimensions (negative lengths,
-        overlapping structures, etc.)
+        Checks for physically impossible dimensions, invalid parameter ranges,
+        and geometric conflicts.
         """
         errors: list[str] = []
         warnings: list[str] = []
 
         for name, value in parameters.items():
-            # Check for negative dimensions
+            if not math.isfinite(value):
+                errors.append(f"{name} = {value} (must be finite)")
+                continue
+
+            # Check for non-positive dimensions
             if any(k in name.lower() for k in ("length", "width", "height", "radius", "thick")):
                 if value <= 0:
                     errors.append(f"{name} = {value} (must be positive)")
@@ -149,6 +157,28 @@ class OptimizationPipeline:
                     warnings.append(f"{name} = {value} mm (very small, may cause mesh issues)")
                 elif value > 1000:
                     warnings.append(f"{name} = {value} mm (very large)")
+            elif any(k in name.lower() for k in ("offset", "depth", "gap", "margin", "spacing")):
+                if value < 0:
+                    errors.append(f"{name} = {value} (must be non-negative)")
+
+        # Relative geometry checks
+        radiator_len = parameters.get("radiator_length_mm") or parameters.get("patch_length_mm")
+        if radiator_len is not None and radiator_len > 0:
+            feed_offset = parameters.get("feed_offset_mm")
+            if feed_offset is not None and feed_offset >= radiator_len:
+                errors.append(f"feed_offset_mm ({feed_offset}) must be less than radiator length ({radiator_len})")
+
+            inset_depth = parameters.get("inset_depth_mm")
+            if inset_depth is not None and inset_depth >= radiator_len / 2:
+                errors.append(f"inset_depth_mm ({inset_depth}) must be less than radiator length / 2 ({radiator_len / 2})")
+
+        # Explicit bounds check if bounds are configured
+        if hasattr(self, "bounds") and self.bounds:
+            for b in self.bounds:
+                if hasattr(b, "name") and b.name in parameters:
+                    val = parameters[b.name]
+                    if val < b.min_value - 1e-9 or val > b.max_value + 1e-9:
+                        errors.append(f"{b.name} = {val} is outside bounds [{b.min_value}, {b.max_value}]")
 
         return {
             "valid": len(errors) == 0,
@@ -161,12 +191,50 @@ class OptimizationPipeline:
     # ------------------------------------------------------------------
 
     def _simulate(self, parameters: dict[str, float]) -> dict[str, float]:
-        """Run simulation with caching."""
+        """Run simulation with caching and pre-simulation geometry validation."""
         assert self.cache is not None
-        cache_context = json.dumps({
-            "runner": self.runner.cache_identity(), "topology": self.topology,
+
+        validation = self.validate_geometry(parameters)
+        if not validation["valid"]:
+            infeasible_record = {
+                "iteration": self._eval_count + 1,
+                "parameters": dict(parameters),
+                "errors": validation["errors"],
+                "timestamp": time.time(),
+            }
+            self.infeasible_candidates.append(infeasible_record)
+            logger.warning("Infeasible candidate rejected: %s", validation["errors"])
+            return {
+                "f_res_ghz": 0.0,
+                "z_real": 0.0,
+                "z_imag": 0.0,
+                "s11_db": 0.0,
+                "vswr": 999.0,
+                "bandwidth_mhz": 0.0,
+                "gain_dbi": -99.0,
+                "efficiency_pct": 0.0,
+                "is_feasible": 0.0,
+                "infeasible": 1.0,
+                "infeasibility_reasons": validation["errors"],
+                "source_label": "INFEASIBLE_GEOMETRY",
+            }
+
+        solver_settings = {
+            "reference_impedance_ohm": self.goal.reference_impedance_ohm,
             "frequency_min_ghz": self.goal.frequency_range.min_ghz,
             "frequency_max_ghz": self.goal.frequency_range.max_ghz,
+            "n_points": self.goal.frequency_range.n_points,
+        }
+        if hasattr(self.runner, "solver_settings"):
+            solver_settings.update(getattr(self.runner, "solver_settings"))
+        if hasattr(self.runner, "mesh_refinement_factor"):
+            solver_settings["mesh_refinement_factor"] = getattr(self.runner, "mesh_refinement_factor")
+
+        cache_context = json.dumps({
+            "runner": self.runner.cache_identity(),
+            "runner_label": self.runner.label(),
+            "topology": self.topology,
+            "solver_settings": solver_settings,
         }, sort_keys=True)
 
         cached = self.cache.get(parameters, context=cache_context)
@@ -190,88 +258,83 @@ class OptimizationPipeline:
     def _cost_function(self, parameters: dict[str, float]) -> float:
         """Multi-objective cost function for optimization."""
         result = self._simulate(parameters)
-        cost = 0.0
+        if result.get("infeasible") or result.get("is_feasible") == 0.0:
+            return 10_000.0 + 100.0 * len(result.get("infeasibility_reasons", [1]))
+
         z0 = self.goal.reference_impedance_ohm
+        center_ghz = self.goal.frequency_range.center_ghz or 2.45
+        cost = 0.0
 
         for obj in self.goal.objectives:
-            metric_val = 0.0
-
-            if obj.metric == "s11_db":
-                s11 = result.get("s11_db")
-                if s11 is None:
-                    z_real = result.get("z_real", 50.0)
-                    z_imag = result.get("z_imag", 0.0)
-                    s11 = s11_from_impedance(z_real, z_imag, z0)
-                s11_val = s11 if s11 is not None else -10.0
-                target = obj.target if obj.target is not None else -10.0
-                metric_val = max(0, s11_val - target)
-
-            elif obj.metric == "impedance_error":
-                z_real = result.get("z_real", 50.0)
-                z_imag = result.get("z_imag", 0.0)
-                metric_val = impedance_error(z_real, z_imag, z0)
-
-            elif obj.metric == "normalized_impedance_error":
-                z_real = result.get("z_real", 50.0)
-                z_imag = result.get("z_imag", 0.0)
-                metric_val = impedance_error(z_real, z_imag, z0) / z0
-
-            elif obj.metric == "resonance_offset_mhz":
-                f_res = result.get("f_res_ghz", 0)
-                target_f = self.goal.frequency_range.center_ghz
-                metric_val = abs(f_res - target_f) * 1000  # in MHz
-
-            elif obj.metric == "bandwidth_mhz":
-                bw = result.get("bandwidth_mhz", 0)
-                target_bw = obj.target or 100
-                metric_val = max(0, target_bw - bw)
-
-            elif obj.metric == "gain_dbi":
-                gain = result.get("gain_dbi", 0)
-                target_gain = obj.target or 0
-                metric_val = max(0, target_gain - gain)
-
-            elif obj.metric == "efficiency":
-                eff = result.get("efficiency_pct", 0)
-                target_eff = obj.target or 50
-                metric_val = max(0, target_eff - eff)
-
-            cost += obj.weight * metric_val
+            cost += obj.weight * compute_normalized_metric(
+                obj.metric, result, obj.target, z0=z0, center_ghz=center_ghz
+            )
 
         return cost
 
     def _cost_for_stage(self, stage: str, result: dict[str, float]) -> float:
-        """Use RF metrics appropriate to the current staged objective."""
+        """Use RF metrics appropriate to current staged objective with regression protection."""
+        if result.get("infeasible") or result.get("is_feasible") == 0.0:
+            return 10_000.0 + 100.0 * len(result.get("infeasibility_reasons", [1]))
+
         z0 = self.goal.reference_impedance_ohm
+        center_ghz = self.goal.frequency_range.center_ghz or 2.45
+
         if stage == "A_resonance":
-            return abs(float(result["f_res_ghz"]) - self.goal.frequency_range.center_ghz) * 1000.0
+            return abs(float(result["f_res_ghz"]) - center_ghz) / center_ghz
+
         if stage == "B_impedance":
-            return impedance_error(float(result["z_real"]), float(result["z_imag"]), z0)
+            base_cost = normalized_impedance_error(
+                float(result.get("z_real", 50.0)), float(result.get("z_imag", 0.0)), z0
+            )
+            # Stage A Protection: resonance must not drift outside the tolerance window
+            freq_error = abs(float(result.get("f_res_ghz", center_ghz)) - center_ghz)
+            excess_freq = max(0.0, freq_error - self.resonance_tolerance_ghz)
+            regression_penalty = 50.0 * (excess_freq / center_ghz)
+            return base_cost + regression_penalty
+
         if stage == "C_s11_bandwidth":
-            s11 = float(result["s11_db"])
-            target = self.goal.early_stop_s11_db
-            bandwidth_penalty = max(0.0, 100.0 - float(result.get("bandwidth_mhz", 0.0))) / 100.0
-            return max(0.0, s11 - target) + bandwidth_penalty
-        return self._cost_function_from_result(result)
+            s11 = float(result.get("s11_db", 0.0))
+            target_s11 = float(self.goal.early_stop_s11_db or -15.0)
+            s11_penalty = max(0.0, s11 - target_s11) / max(1.0, abs(target_s11))
+            actual_bw = float(result.get("bandwidth_mhz", 0.0))
+            bandwidth_penalty = max(0.0, 100.0 - actual_bw) / 100.0
+            base_cost = s11_penalty + bandwidth_penalty
+
+            # Stage A & B Protection
+            freq_error = abs(float(result.get("f_res_ghz", center_ghz)) - center_ghz)
+            excess_freq = max(0.0, freq_error - self.resonance_tolerance_ghz)
+            res_penalty = 50.0 * (excess_freq / center_ghz)
+
+            imp_error = impedance_error(
+                float(result.get("z_real", 50.0)), float(result.get("z_imag", 0.0)), z0
+            )
+            excess_imp = max(0.0, imp_error - self.impedance_tolerance_ohm)
+            imp_penalty = 10.0 * (excess_imp / z0)
+            return base_cost + res_penalty + imp_penalty
+
+        # Stage D_performance
+        base_cost = self._cost_function_from_result(result)
+        s11 = float(result.get("s11_db", 0.0))
+        s11_penalty = max(0.0, s11 - (-10.0)) / 10.0
+        freq_error = abs(float(result.get("f_res_ghz", center_ghz)) - center_ghz)
+        excess_freq = max(0.0, freq_error - self.resonance_tolerance_ghz)
+        return base_cost + 20.0 * s11_penalty + 50.0 * (excess_freq / center_ghz)
 
     def _cost_function_from_result(self, result: dict[str, float]) -> float:
         """Evaluate configured objectives against an already-extracted result."""
+        if result.get("infeasible") or result.get("is_feasible") == 0.0:
+            return 10_000.0 + 100.0 * len(result.get("infeasibility_reasons", [1]))
+
         z0 = self.goal.reference_impedance_ohm
+        center_ghz = self.goal.frequency_range.center_ghz or 2.45
         cost = 0.0
+
         for obj in self.goal.objectives:
-            if obj.metric == "s11_db":
-                metric = max(0.0, float(result["s11_db"]) - (obj.target if obj.target is not None else -10.0))
-            elif obj.metric == "impedance_error":
-                metric = impedance_error(float(result["z_real"]), float(result["z_imag"]), z0)
-            elif obj.metric == "normalized_impedance_error":
-                metric = impedance_error(float(result["z_real"]), float(result["z_imag"]), z0) / z0
-            elif obj.metric == "resonance_offset_mhz":
-                metric = abs(float(result["f_res_ghz"]) - self.goal.frequency_range.center_ghz) * 1000.0
-            elif obj.metric == "bandwidth_mhz":
-                metric = max(0.0, (obj.target or 100.0) - float(result.get("bandwidth_mhz", 0.0)))
-            else:
-                metric = 0.0
-            cost += obj.weight * metric
+            cost += obj.weight * compute_normalized_metric(
+                obj.metric, result, obj.target, z0=z0, center_ghz=center_ghz
+            )
+
         return cost
 
     # ------------------------------------------------------------------
@@ -449,5 +512,7 @@ class OptimizationPipeline:
             },
             "cache_stats": self.cache.stats() if self.cache else {},
             "total_simulations": self._eval_count,
+            "infeasible_count": len(self.infeasible_candidates),
+            "infeasible_candidates": self.infeasible_candidates,
             "runner_label": self.runner.label(),
         }

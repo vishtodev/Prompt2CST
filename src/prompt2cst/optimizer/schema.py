@@ -169,6 +169,80 @@ def s11_from_impedance(
     if mag == 0:
         return -float("inf")
     return 20.0 * math.log10(mag)
+
+
+def compute_normalized_metric(
+    metric: ObjectiveMetric | str,
+    result: dict[str, Any],
+    target: float | None = None,
+    z0: float = 50.0,
+    center_ghz: float = 2.45,
+) -> float:
+    """Calculate a dimensionless, scale-invariant cost for any RF objective.
+
+    Normalizes metric deviations against meaningful physical scales so that
+    frequency offset (MHz), impedance error (Ohm), and S11 (dB) have
+    comparable influence and can be weighted systematically.
+    """
+    metric_str = str(metric)
+
+    if metric_str == ObjectiveMetric.S11_DB:
+        target_val = float(target if target is not None else -10.0)
+        s11 = result.get("s11_db")
+        if s11 is None:
+            z_real = float(result.get("z_real", 50.0))
+            z_imag = float(result.get("z_imag", 0.0))
+            s11 = s11_from_impedance(z_real, z_imag, z0)
+        excess = max(0.0, float(s11) - target_val)
+        return excess / max(1.0, abs(target_val))
+
+    elif metric_str == ObjectiveMetric.VSWR:
+        target_val = float(target if target is not None else 2.0)
+        vswr = result.get("vswr")
+        if vswr is None:
+            s11 = result.get("s11_db")
+            if s11 is not None and math.isfinite(float(s11)):
+                gamma = 10.0 ** (float(s11) / 20.0)
+                gamma = min(max(gamma, 0.0), 0.999999)
+                vswr = (1.0 + gamma) / (1.0 - gamma)
+            else:
+                vswr = 1.0
+        excess = max(0.0, float(vswr) - target_val)
+        return excess / max(1.0, target_val)
+
+    elif metric_str in (ObjectiveMetric.IMPEDANCE_ERROR, ObjectiveMetric.NORMALIZED_IMPEDANCE_ERROR):
+        z_real = float(result.get("z_real", 50.0))
+        z_imag = float(result.get("z_imag", 0.0))
+        return normalized_impedance_error(z_real, z_imag, z0)
+
+    elif metric_str == ObjectiveMetric.RESONANCE_OFFSET_MHZ:
+        f_res = float(result.get("f_res_ghz", 0.0))
+        target_f = float(target if target is not None else center_ghz)
+        target_f_ghz = target_f / 1000.0 if target_f > 50.0 else target_f
+        denom = target_f_ghz if target_f_ghz > 0 else center_ghz
+        return abs(f_res - target_f_ghz) / max(1e-6, denom)
+
+    elif metric_str == ObjectiveMetric.BANDWIDTH_MHZ:
+        bw = float(result.get("bandwidth_mhz", 0.0))
+        target_bw = float(target if target is not None else 100.0)
+        deficit = max(0.0, target_bw - bw)
+        return deficit / max(1.0, target_bw)
+
+    elif metric_str == ObjectiveMetric.GAIN_DBI:
+        gain = float(result.get("gain_dbi", 0.0))
+        target_gain = float(target if target is not None else 2.0)
+        deficit = max(0.0, target_gain - gain)
+        return deficit / max(1.0, abs(target_gain))
+
+    elif metric_str == ObjectiveMetric.EFFICIENCY:
+        eff = float(result.get("efficiency_pct", 0.0))
+        target_eff = float(target if target is not None else 70.0)
+        deficit = max(0.0, target_eff - eff)
+        return deficit / max(1.0, target_eff)
+
+    return 0.0
+
+
 @dataclass
 class ParameterBound:
     name: str

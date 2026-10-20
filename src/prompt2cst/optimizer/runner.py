@@ -93,6 +93,12 @@ class MockCSTRunner(CSTRunnerBase):
     topology: str = "patch"
     seed: int = 42
     center_freq_ghz: float = 2.45
+    solver_settings: dict[str, Any] = field(default_factory=dict)
+
+    def cache_identity(self) -> str:
+        import json
+        settings_str = json.dumps(self.solver_settings, sort_keys=True)
+        return f"{self.label()}|topology={self.topology}|seed={self.seed}|center_freq={self.center_freq_ghz}|settings={settings_str}"
 
     def run_simulation(self, parameters: dict[str, float]) -> Any:
         res_dict = self.run(parameters, freq_min_ghz=self.center_freq_ghz * 0.9, freq_max_ghz=self.center_freq_ghz * 1.1)
@@ -359,11 +365,9 @@ class RealCSTRunner(CSTRunnerBase):
         return "CST_SIMULATION"
 
     def cache_identity(self) -> str:
-        # A real-project path participates in the cache identity.  This keeps
-        # a cached result from a different CST model or backend out of a live
-        # optimization run; the model's own materials/settings remain part of
-        # the supplied project and must be checkpointed by the caller.
-        return f"{self.label()}|{self.progid}|{self.project_path}"
+        import json
+        outputs_str = json.dumps(sorted(self.required_outputs))
+        return f"{self.label()}|{self.progid}|{self.project_path}|outputs={outputs_str}"
 
 
 class CSTResultUnavailableError(RuntimeError):
