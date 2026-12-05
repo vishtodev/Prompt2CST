@@ -1,0 +1,159 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 680" width="1120" height="680" role="img" aria-labelledby="title desc">
+  <title id="title">Prompt2CST Antenna Agent Runtime Architecture</title>
+  <desc id="desc">Modular architecture showing the observe-decide-execute-checkpoint Antenna Agent Runtime, deterministic DesignIR compiler, 14-tool engineering registry, adaptive optimization tracker, scikit-learn surrogate, independent verification, and openEMS/CST backends.</desc>
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0b1220"/>
+      <stop offset="100%" stop-color="#111b2e"/>
+    </linearGradient>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#7dd3fc"/>
+    </marker>
+    <marker id="arrow-amber" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#fbbf24"/>
+    </marker>
+    <marker id="arrow-green" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#34d399"/>
+    </marker>
+    <style>
+      .h1 { font: 700 22px 'Segoe UI', Inter, Arial, sans-serif; fill: #f8fafc; }
+      .sub { font: 400 13px 'Segoe UI', Inter, Arial, sans-serif; fill: #94a3b8; }
+      .sec { font: 700 12px 'Segoe UI', Inter, Arial, sans-serif; letter-spacing: 0.08em; fill: #7dd3fc; }
+      .card-title { font: 700 14px 'Segoe UI', Inter, Arial, sans-serif; fill: #f8fafc; }
+      .card-text { font: 400 12px 'Segoe UI', Inter, Arial, sans-serif; fill: #cbd5e1; }
+      .mono { font: 600 11.5px 'Consolas', 'Courier New', monospace; fill: #93c5fd; }
+      .badge-ok { font: 700 10px 'Segoe UI', Inter, Arial, sans-serif; fill: #052e16; }
+      .badge-ext { font: 700 10px 'Segoe UI', Inter, Arial, sans-serif; fill: #451a03; }
+      .edge-label { font: 600 11px 'Segoe UI', Inter, Arial, sans-serif; fill: #bae6fd; }
+    </style>
+  </defs>
+
+  <rect width="1120" height="680" rx="14" fill="url(#bg)"/>
+  <rect x="16" y="16" width="1088" height="648" rx="10" fill="none" stroke="#1e293b" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <text x="40" y="54" class="h1">Prompt2CST — Antenna Agent Runtime &amp; Safe EM Architecture</text>
+  <text x="40" y="76" class="sub">Observe-Decide-Execute-Checkpoint Loop · Strict DesignIR Boundary · Adaptive Optimization · Host-Verified EM Simulation</text>
+
+  <!-- Legend -->
+  <rect x="780" y="36" width="136" height="24" rx="12" fill="#34d399"/>
+  <text x="848" y="52" text-anchor="middle" class="badge-ok">IMPLEMENTED IN REPO</text>
+  <rect x="928" y="36" width="152" height="24" rx="12" fill="#fbbf24"/>
+  <text x="1004" y="52" text-anchor="middle" class="badge-ext">EXTERNAL SOLVER / HOST</text>
+
+  <!-- Row 1: Entrypoints & Requirement Parsing -->
+  <rect x="40" y="108" width="230" height="96" rx="10" fill="#162238" stroke="#38bdf8" stroke-width="1.8"/>
+  <text x="56" y="132" class="card-title">1. User Prompt / CLI / GUI</text>
+  <text x="56" y="152" class="mono">prompt2cst agent | design</text>
+  <text x="56" y="170" class="card-text">Natural-language prompt, frequency,</text>
+  <text x="56" y="186" class="card-text">bandwidth, budget, solver mode</text>
+
+  <rect x="315" y="108" width="265" height="96" rx="10" fill="#162238" stroke="#38bdf8" stroke-width="1.8"/>
+  <text x="331" y="132" class="card-title">2. Spec &amp; Deterministic Physics</text>
+  <text x="331" y="152" class="mono">prompt_intent · calculations · design</text>
+  <text x="331" y="170" class="card-text">Structured AntennaDesignSpec, analytic</text>
+  <text x="331" y="186" class="card-text">sizing bounds &amp; initial patch/PIFA seed</text>
+
+  <rect x="625" y="108" width="455" height="96" rx="10" fill="#142936" stroke="#34d399" stroke-width="2"/>
+  <text x="641" y="132" class="card-title">3. AgentRuntime &amp; Persistent State Machine</text>
+  <text x="641" y="152" class="mono">AgentRuntime · AgentTaskState · AgentBudget</text>
+  <text x="641" y="170" class="card-text">Tracks candidate, design history, tool traces, optimization tracker, budget</text>
+  <text x="641" y="186" class="card-text">Atomic JSON checkpointing: agent_checkpoint.json (pause / resume)</text>
+
+  <line x1="270" y1="156" x2="313" y2="156" stroke="#7dd3fc" stroke-width="2" marker-end="url(#arrow)"/>
+  <line x1="580" y1="156" x2="623" y2="156" stroke="#7dd3fc" stroke-width="2" marker-end="url(#arrow)"/>
+
+  <!-- Row 2: Decision Policy & Tool Registry -->
+  <rect x="40" y="250" width="320" height="164" rx="10" fill="#162238" stroke="#38bdf8" stroke-width="1.8"/>
+  <text x="56" y="276" class="sec">DECISION LAYER</text>
+  <text x="56" y="298" class="card-title">4. DeterministicEngineeringPolicy</text>
+  <text x="56" y="318" class="mono">policy.py · objective.py</text>
+  <text x="56" y="338" class="card-text">• Inspects state, simulation feedback, and</text>
+  <text x="56" y="354" class="card-text">  infeasibility / convergence warnings</text>
+  <text x="56" y="370" class="card-text">• Selects next tool &amp; validated arguments</text>
+  <text x="56" y="388" class="card-text">• Enforces 5 adaptive stopping criteria</text>
+  <text x="56" y="404" class="mono">min_improvement · patience · convergence</text>
+
+  <rect x="405" y="250" width="675" height="164" rx="10" fill="#162238" stroke="#38bdf8" stroke-width="1.8"/>
+  <text x="421" y="276" class="sec">TOOL EXECUTION LAYER — 14 REGISTERED TOOLS (tools.py)</text>
+
+  <rect x="421" y="290" width="215" height="108" rx="8" fill="#0f172a" stroke="#334155"/>
+  <text x="431" y="310" class="card-title">Spec &amp; Geometry (6)</text>
+  <text x="431" y="328" class="mono">parse_requirements · validate_spec</text>
+  <text x="431" y="344" class="mono">analytical_calculations</text>
+  <text x="431" y="360" class="mono">generate_geometry · validate_geometry</text>
+  <text x="431" y="376" class="mono">inspect_or_modify_geometry</text>
+  <text x="431" y="392" class="card-text">Strict Pydantic v2 · extra="forbid"</text>
+
+  <rect x="646" y="290" width="212" height="108" rx="8" fill="#0f172a" stroke="#334155"/>
+  <text x="658" y="310" class="card-title">EM Solver &amp; Analysis (4)</text>
+  <text x="658" y="328" class="mono">run_em_simulation</text>
+  <text x="658" y="344" class="mono">analyze_s11_resonance</text>
+  <text x="658" y="360" class="mono">analyze_impedance_bandwidth</text>
+  <text x="658" y="376" class="mono">analyze_gain_efficiency</text>
+  <text x="658" y="392" class="card-text">Auto / openEMS / CST / Mock</text>
+
+  <rect x="868" y="290" width="196" height="108" rx="8" fill="#0f172a" stroke="#334155"/>
+  <text x="880" y="310" class="card-title">Search, ML &amp; Verify (4)</text>
+  <text x="880" y="328" class="mono">run_optimizer</text>
+  <text x="880" y="344" class="mono">predict_surrogate</text>
+  <text x="880" y="360" class="mono">compare_candidates</text>
+  <text x="880" y="376" class="mono">verify_design</text>
+  <text x="880" y="392" class="card-text">Adaptive stopping &amp; evidence</text>
+
+  <!-- Connections between Runtime, Policy, and Tools -->
+  <path d="M 730 204 L 730 226 L 200 226 L 200 248" fill="none" stroke="#7dd3fc" stroke-width="2" marker-end="url(#arrow)"/>
+  <text x="455" y="220" text-anchor="middle" class="edge-label">Observe State &amp; Budget</text>
+  <line x1="360" y1="332" x2="403" y2="332" stroke="#7dd3fc" stroke-width="2" marker-end="url(#arrow)"/>
+  <path d="M 964 250 L 964 206" fill="none" stroke="#34d399" stroke-width="2" marker-end="url(#arrow-green)"/>
+  <text x="974" y="232" class="edge-label">Record &amp; Checkpoint</text>
+
+  <!-- Row 3: Optimization, ML Surrogate, Verification, Backends -->
+  <rect x="40" y="458" width="250" height="176" rx="10" fill="#162238" stroke="#38bdf8" stroke-width="1.8"/>
+  <text x="56" y="482" class="card-title">5. Adaptive Optimization</text>
+  <text x="56" y="502" class="mono">staged_optimizer · tracker</text>
+  <text x="56" y="522" class="card-text">• Normalized multi-objective cost</text>
+  <text x="56" y="538" class="card-text">• Stage non-regression guard</text>
+  <text x="56" y="554" class="card-text">• Deterministic cache keys (mesh</text>
+  <text x="56" y="570" class="card-text">  &amp; solver settings included)</text>
+  <text x="56" y="590" class="mono">AntennaSurrogate (surrogate.py)</text>
+  <text x="56" y="608" class="card-text">GroupShuffleSplit · RF / GBR / Ridge</text>
+  <text x="56" y="624" class="card-text">MAE / RMSE / R² vs Dummy baseline</text>
+
+  <rect x="320" y="458" width="250" height="176" rx="10" fill="#142936" stroke="#34d399" stroke-width="1.8"/>
+  <text x="336" y="482" class="card-title">6. Independent Verification</text>
+  <text x="336" y="502" class="mono">verifier.py · verify_candidate</text>
+  <text x="336" y="522" class="card-text">Checks independent of optimizer:</text>
+  <text x="336" y="538" class="card-text">• Resonance error vs target f₀</text>
+  <text x="336" y="554" class="card-text">• Peak return loss (S11 &lt;= target)</text>
+  <text x="336" y="570" class="card-text">• Impedance bandwidth (MHz)</text>
+  <text x="336" y="586" class="card-text">• Geometry bounds &amp; solver checks</text>
+  <text x="336" y="604" class="card-text">• Distinguishes mock vs real EM data</text>
+  <text x="336" y="622" class="mono">FINALIZE_REPORT -&gt; Markdown/JSON</text>
+
+  <rect x="600" y="458" width="235" height="176" rx="10" fill="#1e1b18" stroke="#fbbf24" stroke-width="1.8" stroke-dasharray="6 4"/>
+  <text x="616" y="482" class="card-title">7A. openEMS Backend</text>
+  <text x="616" y="502" class="mono">openems_backend.py</text>
+  <text x="616" y="522" class="card-text">• Parameterized PIFA FDTD script</text>
+  <text x="616" y="538" class="card-text">• S11 &amp; input impedance extraction</text>
+  <text x="616" y="554" class="card-text">• Clean stale results before run</text>
+  <text x="616" y="574" class="card-text" fill="#fde68a">Requires local openEMS +</text>
+  <text x="616" y="590" class="card-text" fill="#fde68a">CSXCAD runtime installation</text>
+  <text x="616" y="612" class="mono">Mock fallback clearly flagged</text>
+
+  <rect x="855" y="458" width="225" height="176" rx="10" fill="#1e1b18" stroke="#fbbf24" stroke-width="1.8" stroke-dasharray="6 4"/>
+  <text x="871" y="482" class="card-title">7B. CST Studio Compiler</text>
+  <text x="871" y="502" class="mono">cst_compiler · cst_bridge</text>
+  <text x="871" y="522" class="card-text">• Deterministic History List VBA</text>
+  <text x="871" y="538" class="card-text">• Read-only preview vs execute</text>
+  <text x="871" y="554" class="card-text">• SHA-256 plan approval gate</text>
+  <text x="871" y="574" class="card-text" fill="#fde68a">Requires Windows + CST</text>
+  <text x="871" y="590" class="card-text" fill="#fde68a">Studio Suite 2026 + license</text>
+  <text x="871" y="612" class="mono">Never runs LLM-emitted VBA</text>
+
+  <!-- Vertical connections to Row 3 -->
+  <line x1="940" y1="398" x2="940" y2="456" stroke="#fbbf24" stroke-width="1.8" stroke-dasharray="5 3" marker-end="url(#arrow-amber)"/>
+  <line x1="745" y1="398" x2="718" y2="456" stroke="#fbbf24" stroke-width="1.8" stroke-dasharray="5 3" marker-end="url(#arrow-amber)"/>
+  <line x1="524" y1="398" x2="445" y2="456" stroke="#34d399" stroke-width="2" marker-end="url(#arrow-green)"/>
+  <path d="M 200 414 L 200 456" fill="none" stroke="#7dd3fc" stroke-width="2" marker-end="url(#arrow)"/>
+</svg>

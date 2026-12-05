@@ -1,78 +1,33 @@
-# Architecture
+# System Architecture
 
-Prompt2CST is a Python 3.11/PySide6 desktop application with a local FastMCP
-compatibility server. There is no browser frontend or public HTTP backend.
-CST 2026 COM automation is the final local write boundary.
+Prompt2CST is a **Python 3.11 / PySide6** desktop application, CLI toolchain, FastMCP server, and observation-driven **Antenna Agent Runtime** with deterministic EM compilation for **CST Studio Suite 2026** and **openEMS FDTD**.
 
-```mermaid
-flowchart LR
-    UI["Qt Quick desktop"] --> Controller["Qt controller"]
-    Controller --> Session["Persistent swarm session"]
-    Session --> Coordinator["Swarm coordinator"]
-    Coordinator --> Req["Requirements model"]
-    Req --> Calc["Deterministic RF calculations"]
-    Calc --> RF["Calculation reasoning model"]
-    RF --> Params["Parameter model"]
-    Params --> Geometry["Geometry model"]
-    Geometry --> Simulation["Simulation model"]
-    Simulation --> Validate["Deterministic validator"]
-    Validate --> Critic["Critic model"]
-    Critic --> Compiler["Deterministic CST compiler"]
-    Compiler --> Preview["Immutable preview + SHA-256"]
-    Preview --> Approval{"Human approval"}
-    Approval -->|"exact plan + matching hash"| Bridge["CST COM bridge"]
-    Bridge --> CST["New CST 2026 project"]
-```
+![Prompt2CST Antenna Agent Runtime Architecture](../assets/architecture/agent_runtime_architecture.svg)
 
-## Swarm runtime
+## Architectural Layers
 
-Each changed non-build prompt is a new revision in one persisted design
-conversation. Reusing the same prompt for a later phase resumes from the last
-typed checkpoint without repeating completed specialist calls. The coordinator
-runs through the selected target phase:
+1. **User & Agent Entry Points**
+   - **Desktop GUI (`prompt2cst-gui`)**: PySide6/QML liquid-glass workspace backed by `Prompt2CSTController` and persistent swarm sessions (`swarm_sessions/*.json`).
+   - **CLI (`prompt2cst`)**: Exposes both deterministic design/diagnostic commands (`design`, `doctor`, `capabilities`, `openems-*`, `cst-*`) and the autonomous `prompt2cst agent` loop.
+   - **Local FastMCP Server (`prompt2cst-mcp`)**: Exposes read-only design preview and approval-gated CST execution tools (`server.py`).
 
-`requirements -> calculations -> parameters -> modeling -> simulation ->
-validation -> preview`.
+2. **Specification, RF Physics & Canonical DesignIR**
+   - `autonomous.py` / `prompt_intent.py` extracts structured antenna requirements from natural-language prompts or YAML/JSON specs (`examples/smart_glasses_2.45ghz.yaml`).
+   - `calculations.py` and `design.py` compute wavelength, effective permittivity, and first-pass antenna geometry for supported families (center-fed dipole, wire monopole, rectangular patch, temple/planar PIFA).
+   - `adapters.py` and `design_ir.py` convert every family into one canonical `DesignIR` schema (`extra="forbid"`).
+   - `validation.py` enforces deterministic frequency, physical dimension, feed, and envelope bounds.
 
-Every model handoff uses a strict Pydantic artifact. Models never receive a
-CST-writing tool. The calculation service owns arithmetic, the validator owns
-blocking decisions, and the compiler owns executable CST History List text.
-The critic may explain findings but cannot override deterministic errors.
+3. **Antenna Agent Runtime (`src/prompt2cst/agent_runtime/`)**
+   - Manages stateful, resumable execution (`AntennaTaskState`, `AgentBudget`, atomic `agent_checkpoint.json`).
+   - `DeterministicEngineeringPolicy` selects one validated tool per step from the 14-tool `ToolRegistry` based on observed outputs.
+   - See [agent-runtime.md](agent-runtime.md) for full details.
 
-Selecting an early phase stops the chain at that checkpoint. Selecting Preview
-runs all missing work, stores the canonical DesignIR and model provenance, then
-creates an immutable plan. A later chat message begins a new revision, clears
-downstream artifacts, and moves the prior plan out of `AWAITING_APPROVAL`.
+4. **Adaptive Optimization & Surrogate Layer**
+   - `src/prompt2cst/agent_runtime/objective.py` provides constraint-aware multi-metric objective scoring (`INFEASIBLE_SCORE = 1e9` for invalid/unsimulated candidates).
+   - `src/prompt2cst/optimizer/` provides staged parameter tuning (Resonance → Impedance → S11/Bandwidth → Performance), stage non-regression protection, and solver/mesh-aware cache keys (`runner.py`, `staged_optimizer.py`).
+   - `src/prompt2cst/surrogate.py` trains `scikit-learn` regressors evaluated strictly with `GroupShuffleSplit` across design configurations.
 
-Build is not a model phase. It is enabled only when the active session has a
-non-blocking immutable preview. The controller displays that exact plan ID,
-content hash, and preview for approval; the deterministic executor then calls
-`PlanService.execute_approved_plan()`. No model regenerates the design during
-Build.
-
-## Persistence
-
-Prompt-run summaries live in `prompt_history.json`. Typed conversation state,
-messages, phase artifacts, DesignIR, validation, model accounting, plan
-references, and execution results live in `swarm_sessions/*.json`. Immutable
-plans, workflow records, and execution progress use their existing state
-folders. All are below the configured state directory. The desktop **Clear**
-action invalidates every pending plan before removing prompt and swarm-session
-history; generated plan and execution records remain auditable state.
-
-## Trust boundaries
-
-Model output is schema input, never executable code. Only the compiler creates
-CST History List commands. Preview performs no COM writes. Execution needs the
-stored plan ID, exact SHA-256 content hash, and explicit approval. The bridge
-creates a new project, records each completed operation, stops at the exact
-failed operation, and saves only after the compiled sequence completes.
-
-## Compatibility
-
-Wire monopole, center-fed dipole, rectangular patch, and custom parametric
-inputs have DesignIR adapters. Legacy MCP tools remain compatibility surfaces,
-while the desktop swarm uses the universal DesignIR/PlanService path.
-
-Live solver launch and live CST tree-result extraction remain disabled until
-their CST 2026 automation syntax and licence controls are verified.
+5. **Execution & Trust Boundaries**
+   - **No LLM-executed code**: LLM/agent planning outputs populate Pydantic schemas only — never shell commands, Python, JavaScript, paths, or raw VBA macros.
+   - **Preview vs. Execution Separation**: Preview never invokes `Solver.Start`. Live CST execution requires an immutable plan, explicit human approval, and an exact SHA-256 content-hash match (`plans.py`).
+   - **Independent Verification (`verifier.py`)**: Strictly separates `VERIFIED_SIMULATION` (`openems_fdtd` / `cst_simulation`) from `MOCK_SIMULATED_ONLY` and `ESTIMATED_ONLY`.
