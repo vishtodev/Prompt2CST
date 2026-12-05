@@ -16,6 +16,7 @@ from prompt2cst.agent_runtime import (
 )
 from prompt2cst.cli import main as cli_main
 from prompt2cst.openems_backend import (
+    backend_status,
     build_project,
     execute_project,
     extract_openems_metrics,
@@ -31,6 +32,7 @@ from prompt2cst.optimizer.runner import (
     OpenEMSUnavailableError,
 )
 from prompt2cst.optimizer.schema import OptimizationGoalSchema
+from prompt2cst.readiness import readiness_report
 
 
 def _fake_openems_result(
@@ -350,6 +352,101 @@ class OpenEMSPatchPipelineTests(unittest.TestCase):
             self.assertEqual(code, 0)
             payload = json.loads(out.getvalue())
             self.assertEqual(payload["status"], "BACKEND_UNAVAILABLE")
+
+    def test_docker_openems_backend_status_execution_and_timeout(self) -> None:
+        with patch("prompt2cst.openems_backend.importlib.util.find_spec", return_value=None), patch(
+            "prompt2cst.openems_backend.shutil.which", return_value=None
+        ), patch(
+            "prompt2cst.openems_backend.docker_backend_status",
+            return_value={
+                "available": True,
+                "executable": "docker",
+                "daemon_running": True,
+                "image": "prompt2cst/openems:v0.37.0",
+                "image_present": True,
+            },
+        ):
+            st = backend_status()
+            self.assertTrue(st["available"])
+            self.assertEqual(st["execution_backend"], "docker")
+            self.assertEqual(st["docker_image"], "prompt2cst/openems:v0.37.0")
+            self.assertEqual(st["status"], "READY")
+
+            with patch("prompt2cst.readiness.backend_status", return_value=st), patch(
+                "prompt2cst.readiness.platform.system", return_value="Linux"
+            ):
+                rep = readiness_report()
+            self.assertTrue(rep["modes"]["openems_simulate"])
+            self.assertTrue(rep["openems"]["bindings_importable"])
+
+        with TemporaryDirectory() as tmpdir:
+            project = build_project("patch", 2.45e9)
+            write_project(project, tmpdir)
+            fake_res = _fake_openems_result(
+                project.canonical_sha256,
+                fmin=project.frequency_min_hz,
+                fmax=project.frequency_max_hz,
+                f_res_hz=2.45e9,
+                s11_min_db=-14.2,
+            )
+
+            seen_cmds: list[list[str]] = []
+
+            class FakeDockerProc:
+                returncode = 0
+                pid = 4242
+
+                def __init__(self, cmd, stdout=None, **_kwargs):
+                    seen_cmds.append(list(cmd))
+                    self._stdout = stdout
+
+                def communicate(self, timeout=None):
+                    if self._stdout is not None:
+                        self._stdout.write(b"[@ 5s] Timestep: 2000 || Energy: ~1e-5 (-45.12dB)\n")
+                        self._stdout.flush()
+                    (Path(tmpdir) / "results.json").write_text(json.dumps(fake_res), encoding="utf-8")
+                    return (b"", b"")
+
+            docker_status = {
+                "available": True,
+                "execution_backend": "docker",
+                "docker_image": "prompt2cst/openems:v0.37.0",
+                "docker_executable": "docker",
+            }
+            with patch("prompt2cst.openems_backend.backend_status", return_value=docker_status), patch(
+                "prompt2cst.openems_backend.subprocess.Popen", side_effect=FakeDockerProc
+            ):
+                out = execute_project(tmpdir, timeout_seconds=30, minimum_free_bytes=0)
+
+            self.assertEqual(out["status"], "COMPLETED")
+            self.assertEqual(seen_cmds[0][0:3], ["docker", "run", "--rm"])
+            self.assertIn("prompt2cst/openems:v0.37.0", seen_cmds[0])
+            self.assertIn("/work/run_openems.py", seen_cmds[0])
+
+            # Timeout path removes container cleanly
+            class HungDockerProc:
+                pid = 9898
+
+                def communicate(self, timeout=None):
+                    if timeout is not None:
+                        raise subprocess.TimeoutExpired(cmd="docker", timeout=timeout)
+                    return (b"", b"")
+
+            rm_calls: list[list[str]] = []
+
+            def fake_sub_run(cmd, **_kwargs):
+                rm_calls.append(list(cmd))
+                return subprocess.CompletedProcess(cmd, 0)
+
+            with patch("prompt2cst.openems_backend.backend_status", return_value=docker_status), patch(
+                "prompt2cst.openems_backend.subprocess.Popen", return_value=HungDockerProc()
+            ), patch("prompt2cst.openems_backend.subprocess.run", side_effect=fake_sub_run), patch(
+                "prompt2cst.openems_backend.os.killpg", create=True
+            ):
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    execute_project(tmpdir, timeout_seconds=1, minimum_free_bytes=0)
+
+            self.assertTrue(any(cmd[:3] == ["docker", "rm", "-f"] for cmd in rm_calls))
 
 
 if __name__ == "__main__":

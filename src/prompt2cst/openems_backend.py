@@ -17,7 +17,9 @@ import signal
 import subprocess
 import sys
 import time
+import uuid
 from collections import deque
+from functools import lru_cache
 from hashlib import sha256
 from pathlib import Path
 from typing import Callable, Literal
@@ -25,6 +27,7 @@ from typing import Callable, Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 C0 = 299_792_458.0
+DEFAULT_OPENEMS_DOCKER_IMAGE = "prompt2cst/openems:v0.37.0"
 
 
 class _StrictModel(BaseModel):
@@ -124,6 +127,78 @@ class OpenEMSProject(_StrictModel):
         return sha256(raw).hexdigest()
 
 
+@lru_cache(maxsize=4)
+def _probe_native_bindings(python_exe: str, install_root: str) -> bool:
+    """Verify native CSXCAD/openEMS shared libraries actually load cleanly."""
+    try:
+        probe = subprocess.run(
+            [python_exe, "-c", "import CSXCAD, openEMS"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        return probe.returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+_DOCKER_PROBE_TTL_S = 15.0
+_DOCKER_STATUS_CACHE: dict[tuple[str, str], tuple[float, dict[str, object]]] = {}
+
+
+def docker_backend_status() -> dict[str, object]:
+    """Check whether Docker CLI, Linux engine daemon, and configured openEMS image are available."""
+    image = os.environ.get("PROMPT2CST_OPENEMS_DOCKER_IMAGE", DEFAULT_OPENEMS_DOCKER_IMAGE)
+    docker_exe = shutil.which("docker")
+    if not docker_exe:
+        return {
+            "available": False,
+            "executable": None,
+            "daemon_running": False,
+            "image": image,
+            "image_present": False,
+        }
+    cache_key = (docker_exe, image)
+    now = time.monotonic()
+    cached = _DOCKER_STATUS_CACHE.get(cache_key)
+    if cached is not None and (now - cached[0]) < _DOCKER_PROBE_TTL_S:
+        return dict(cached[1])
+    try:
+        info = subprocess.run(
+            [docker_exe, "info", "--format", "{{.ServerVersion}}"],
+            capture_output=True,
+            text=True,
+            timeout=8,
+            check=False,
+        )
+        daemon_running = info.returncode == 0 and bool(info.stdout.strip())
+    except (OSError, subprocess.TimeoutExpired):
+        daemon_running = False
+    image_present = False
+    if daemon_running:
+        try:
+            inspect = subprocess.run(
+                [docker_exe, "image", "inspect", image],
+                capture_output=True,
+                text=True,
+                timeout=8,
+                check=False,
+            )
+            image_present = inspect.returncode == 0
+        except (OSError, subprocess.TimeoutExpired):
+            image_present = False
+    result: dict[str, object] = {
+        "available": bool(docker_exe and daemon_running and image_present),
+        "executable": docker_exe,
+        "daemon_running": daemon_running,
+        "image": image,
+        "image_present": image_present,
+    }
+    _DOCKER_STATUS_CACHE[cache_key] = (now, result)
+    return dict(result)
+
+
 def backend_status() -> dict[str, object]:
     root = configure_openems_environment()
     modules = {
@@ -134,12 +209,32 @@ def backend_status() -> dict[str, object]:
     if executable is None and root is not None:
         candidate = root / "openEMS.exe"
         executable = str(candidate) if candidate.is_file() else None
-    available = all(modules.values()) and executable is not None
+    native_candidates = all(modules.values()) and executable is not None
+    native_usable = (
+        native_candidates and _probe_native_bindings(sys.executable, str(root or ""))
+    )
+
+    docker = docker_backend_status() if not native_usable else {"available": False, "image": os.environ.get("PROMPT2CST_OPENEMS_DOCKER_IMAGE", DEFAULT_OPENEMS_DOCKER_IMAGE)}
+    docker_usable = bool(docker.get("available"))
+
+    if native_usable:
+        execution_backend = "native"
+    elif docker_usable:
+        execution_backend = "docker"
+    else:
+        execution_backend = "none"
+
+    available = native_usable or docker_usable
     return {
         "available": available,
+        "execution_backend": execution_backend,
         "python_modules": modules,
-        "executable": executable,
+        "executable": executable if native_usable else (str(docker.get("executable")) if docker_usable else executable),
         "install_root": str(root) if root is not None else None,
+        "native_usable": native_usable,
+        "docker": docker,
+        "docker_image": str(docker.get("image", "")) if docker_usable else None,
+        "docker_executable": str(docker.get("executable", "")) if docker_usable else None,
         "status": "READY" if available else "BACKEND_UNAVAILABLE",
     }
 
@@ -297,9 +392,34 @@ def execute_project(
         result_path.unlink()
     run_started_ns = time.time_ns()
     log_path = root / "solver.log"
+    use_docker = status.get("execution_backend") == "docker"
+    container_name = f"p2c-openems-{uuid.uuid4().hex[:12]}"
+    if use_docker:
+        docker_exe = str(status.get("docker_executable") or shutil.which("docker") or "docker")
+        docker_image = str(
+            status.get("docker_image")
+            or os.environ.get("PROMPT2CST_OPENEMS_DOCKER_IMAGE", DEFAULT_OPENEMS_DOCKER_IMAGE)
+        )
+        cmd = [
+            docker_exe,
+            "run",
+            "--rm",
+            "--name",
+            container_name,
+            "-v",
+            f"{root}:/work",
+            "-w",
+            "/work",
+            docker_image,
+            "/work/run_openems.py",
+            "--run",
+        ]
+    else:
+        cmd = [sys.executable, "-u", str(script_path), "--run"]
+
     with log_path.open("wb") as log_file:
         process = subprocess.Popen(
-            [sys.executable, "-u", str(script_path), "--run"],
+            cmd,
             cwd=root, stdout=log_file, stderr=subprocess.STDOUT,
             creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0,
             start_new_session=os.name != "nt",
@@ -307,6 +427,11 @@ def execute_project(
         try:
             process.communicate(timeout=timeout_seconds)
         except subprocess.TimeoutExpired:
+            if use_docker:
+                subprocess.run(
+                    [docker_exe, "rm", "-f", container_name],
+                    capture_output=True, check=False,
+                )
             if os.name == "nt":
                 subprocess.run(
                     ["taskkill", "/PID", str(process.pid), "/T", "/F"],
