@@ -88,7 +88,7 @@ class OpenEMSProject(_StrictModel):
     solver_recipe_version: Literal[
         "openems-fdtd-v2", "openems-fdtd-v3", "openems-fdtd-v4"
     ] = "openems-fdtd-v4"
-    family: Literal["pifa", "helix", "yagi_uda", "horn", "vivaldi"]
+    family: Literal["patch", "pifa", "helix", "yagi_uda", "horn", "vivaldi"]
     frequency_min_hz: float = Field(gt=0)
     frequency_max_hz: float = Field(gt=0)
     unit_m: float = Field(default=1e-3, gt=0)
@@ -175,6 +175,13 @@ def build_project(
     mesh_refinement_factor: float = 1.0,
     pifa_length_scale: float = 1.0,
     pifa_feed_fraction: float = 0.22,
+    patch_length_mm: float | None = None,
+    patch_width_mm: float | None = None,
+    substrate_height_mm: float | None = None,
+    feed_offset_mm: float | None = None,
+    relative_permittivity: float = 4.3,
+    loss_tangent: float = 0.02,
+    target_impedance_ohm: float = 50.0,
 ) -> OpenEMSProject:
     if center_frequency_hz <= 0:
         raise ValueError("center_frequency_hz must be positive")
@@ -186,7 +193,10 @@ def build_project(
         raise ValueError("pifa_length_scale must be between 0.6 and 1.6")
     if not 0.05 <= pifa_feed_fraction <= 0.95:
         raise ValueError("pifa_feed_fraction must be between 0.05 and 0.95")
+    if target_impedance_ohm <= 0:
+        raise ValueError("target_impedance_ohm must be positive")
     builders = {
+        "patch": _patch,
         "pifa": _pifa,
         "helix": _helix,
         "yagi": _yagi,
@@ -205,11 +215,27 @@ def build_project(
         pifa_length_scale != 1.0 or pifa_feed_fraction != 0.22
     ):
         raise ValueError("PIFA tuning parameters require family=pifa")
-    project = (
-        _pifa(fmin, fmax, pifa_length_scale, pifa_feed_fraction)
-        if normalized == "pifa"
-        else builder(fmin, fmax)
-    )
+    if normalized != "patch" and any(
+        val is not None
+        for val in (patch_length_mm, patch_width_mm, substrate_height_mm, feed_offset_mm)
+    ):
+        raise ValueError("Patch geometry parameters require family=patch")
+    if normalized == "pifa":
+        project = _pifa(fmin, fmax, pifa_length_scale, pifa_feed_fraction)
+    elif normalized == "patch":
+        project = _patch(
+            fmin,
+            fmax,
+            patch_length_mm=patch_length_mm,
+            patch_width_mm=patch_width_mm,
+            substrate_height_mm=substrate_height_mm,
+            feed_offset_mm=feed_offset_mm,
+            relative_permittivity=relative_permittivity,
+            loss_tangent=loss_tangent,
+            target_impedance_ohm=target_impedance_ohm,
+        )
+    else:
+        project = builder(fmin, fmax)
     return project.model_copy(update={
         "nf2ff": include_far_field,
         "mesh_refinement_factor": mesh_refinement_factor,
@@ -230,7 +256,7 @@ def write_project(project: OpenEMSProject, output_dir: str | Path) -> dict[str, 
         "plan": str(plan_path),
         "script": str(script_path),
         "sha256": project.canonical_sha256,
-        "backend_status": str(backend_status()["status"]),
+        "backend_status": str(backend_status().get("status", "BACKEND_UNAVAILABLE")),
     }
 
 
@@ -363,6 +389,100 @@ def validate_result(result: dict[str, object], project: OpenEMSProject) -> None:
             raise RuntimeError("OPENEMS_RESULT_INVALID: nonfinite far-field metric")
         if not 0 <= far_field["radiation_efficiency_percent"] <= 105:
             raise RuntimeError("OPENEMS_RESULT_INVALID: implausible radiation efficiency")
+
+
+def patch_dimensions(project: OpenEMSProject) -> dict[str, float]:
+    """Extract build dimensions from a microstrip patch OpenEMSProject."""
+    if project.family != "patch":
+        raise ValueError("Patch dimensions require a patch project")
+    parts = {primitive.name: primitive for primitive in project.primitives}
+    ground, substrate, patch = (
+        parts["ground"],
+        parts["substrate"],
+        parts["patch"],
+    )
+    mats = {m.name: m for m in project.materials}
+    sub_mat = mats[substrate.material]
+    patch_len = patch.stop[0] - patch.start[0]
+    return {
+        "patch_length_mm": round(patch_len, 4),
+        "patch_width_mm": round(patch.stop[1] - patch.start[1], 4),
+        "substrate_height_mm": round(substrate.stop[2] - substrate.start[2], 4),
+        "ground_length_mm": round(ground.stop[0] - ground.start[0], 4),
+        "ground_width_mm": round(ground.stop[1] - ground.start[1], 4),
+        "feed_offset_mm": round(project.port.start[0] - patch.start[0], 4),
+        "relative_permittivity": float(sub_mat.epsilon_r),
+        "loss_tangent": float(sub_mat.loss_tangent),
+    }
+
+
+def extract_openems_metrics(
+    result: dict[str, object],
+    target_frequency_hz: float,
+    *,
+    target_s11_db: float = -10.0,
+) -> dict[str, object]:
+    """Convert validated openEMS ``results.json`` output into canonical RF metrics."""
+    freqs = list(result["frequency_hz"])  # type: ignore[arg-type]
+    s11_curve = list(result["s11_db"])  # type: ignore[arg-type]
+    z_re_curve = list(result["z_real_ohm"])  # type: ignore[arg-type]
+    z_im_curve = list(result["z_imag_ohm"])  # type: ignore[arg-type]
+
+    target_idx = min(
+        range(len(freqs)), key=lambda i: abs(float(freqs[i]) - target_frequency_hz)
+    )
+    target_s11 = float(s11_curve[target_idx])
+    best_freq_hz = float(result["best_frequency_hz"])  # type: ignore[arg-type]
+    best_idx = min(
+        range(len(freqs)), key=lambda i: abs(float(freqs[i]) - best_freq_hz)
+    )
+    res_s11 = float(result["best_s11_db"])  # type: ignore[arg-type]
+
+    # Sampled -10 dB (or target_s11_db) impedance bandwidth around resonance and target
+    target_band = sampled_s11_band(result, target_frequency_hz, threshold_db=target_s11_db)
+    res_band = sampled_s11_band(result, best_freq_hz, threshold_db=target_s11_db)
+    bw_mhz = (
+        float(target_band["sampled_bandwidth_hz"]) / 1e6
+        if target_band is not None
+        else 0.0
+    )
+    res_bw_mhz = (
+        float(res_band["sampled_bandwidth_hz"]) / 1e6
+        if res_band is not None
+        else 0.0
+    )
+
+    z_re = float(z_re_curve[target_idx])
+    z_im = float(z_im_curve[target_idx])
+    gamma = min(max(10.0 ** (res_s11 / 20.0), 0.0), 0.999999)
+    vswr = (1.0 + gamma) / (1.0 - gamma)
+
+    metrics: dict[str, object] = {
+        "f_res_ghz": round(best_freq_hz / 1e9, 6),
+        "best_frequency_hz": best_freq_hz,
+        "s11_db": round(res_s11, 4),
+        "target_s11_db_at_center": round(target_s11, 4),
+        "best_s11_db": round(res_s11, 4),
+        "z_real": round(z_re, 4),
+        "z_imag": round(z_im, 4),
+        "z_real_at_resonance": round(float(z_re_curve[best_idx]), 4),
+        "z_imag_at_resonance": round(float(z_im_curve[best_idx]), 4),
+        "vswr": round(vswr, 4),
+        "bandwidth_mhz": round(bw_mhz, 3),
+        "resonance_bandwidth_mhz": round(res_bw_mhz, 3),
+        "sampled_band_at_target": target_band,
+        "sampled_band_at_resonance": res_band,
+        "frequency_hz": freqs,
+        "s11_curve_db": s11_curve,
+        "project_sha256": str(result.get("project_sha256", "")),
+        "source_label": "OPENEMS_FDTD",
+    }
+    if "far_field" in result and isinstance(result["far_field"], dict):
+        ff = result["far_field"]
+        metrics["gain_dbi"] = ff.get("realized_gain_dbi")
+        metrics["directivity_dbi"] = ff.get("directivity_dbi")
+        metrics["efficiency_pct"] = ff.get("radiation_efficiency_percent")
+    return metrics
 
 
 def pifa_dimensions(project: OpenEMSProject) -> dict[str, float]:
@@ -901,7 +1021,12 @@ for primitive in PLAN["primitives"]:
                 and (primitive["name"] in ("ground", "radiator")
                      or (primitive["name"] == "short" and axis == "y"))
             )
-            if pifa_edge:
+            patch_edge = (
+                PLAN["family"] == "patch"
+                and axis in ("x", "y")
+                and primitive["name"] in ("ground", "patch")
+            )
+            if pifa_edge or patch_edge:
                 highres = min(step / 1.5, (hi - lo) / 8)
                 if (PLAN["solver_recipe_version"] == "openems-fdtd-v4"
                         and primitive["name"] == "radiator" and axis == "x"):
@@ -918,6 +1043,11 @@ for primitive in PLAN["primitives"]:
                     ))
             else:
                 edge_lines[axis].extend((lo, hi))
+        if PLAN["family"] == "patch" and primitive["name"] == "substrate":
+            z0, z1 = primitive["start"][2], primitive["stop"][2]
+            if z1 > z0:
+                dz = (z1 - z0) / 3.0
+                edge_lines["z"].extend((z0 + dz, z0 + 2.0 * dz))
     if primitive["kind"] == "cylinder":
         radius = primitive["radius_mm"]
         for index, axis in enumerate(axis_names):
@@ -1024,6 +1154,117 @@ def _common(fmin: float, fmax: float) -> dict[str, object]:
             "fabrication tolerance sweep",
         ],
     }
+
+
+def _patch(
+    fmin: float,
+    fmax: float,
+    *,
+    patch_length_mm: float | None = None,
+    patch_width_mm: float | None = None,
+    substrate_height_mm: float | None = None,
+    feed_offset_mm: float | None = None,
+    relative_permittivity: float = 4.3,
+    loss_tangent: float = 0.02,
+    target_impedance_ohm: float = 50.0,
+) -> OpenEMSProject:
+    from .design import PatchInputs, calculate_rectangular_patch
+
+    f0 = (fmin + fmax) / 2.0
+    h_init = substrate_height_mm if substrate_height_mm is not None else 1.6
+    design = calculate_rectangular_patch(
+        PatchInputs(
+            frequency_ghz=f0 / 1e9,
+            relative_permittivity=relative_permittivity,
+            substrate_height_mm=h_init,
+            loss_tangent=loss_tangent,
+            feed_impedance_ohm=target_impedance_ohm,
+        )
+    )
+    length = float(patch_length_mm) if patch_length_mm is not None else float(design.patch_length_mm)
+    width = float(patch_width_mm) if patch_width_mm is not None else float(design.patch_width_mm)
+    h = float(h_init)
+    feed_off = float(feed_offset_mm) if feed_offset_mm is not None else float(design.inset_depth_mm)
+
+    if length <= 0 or width <= 0 or h <= 0:
+        raise ValueError("Patch dimensions and substrate height must be positive")
+    if feed_off <= 0 or feed_off >= length:
+        raise ValueError(f"feed_offset_mm ({feed_off}) must lie strictly within (0, {length})")
+
+    ground_l = length + max(6.0 * h, 12.0)
+    ground_w = width + max(6.0 * h, 12.0)
+    feed_x = -length / 2.0 + feed_off
+    air_padding_mm = C0 / fmin * 1000.0 / 4.0
+
+    common = _common(fmin, fmax)
+    base_materials = common.pop("materials")
+    wavelength_mm = C0 / fmin * 1000.0
+    common["mesh_max_mm"] = min(
+        wavelength_mm / 25.0,
+        wavelength_mm / (25.0 * math.sqrt(relative_permittivity)),
+    )
+
+    return OpenEMSProject(
+        family="patch",
+        **common,
+        simulation_box_mm=(
+            ground_l + 2.0 * air_padding_mm,
+            ground_w + 2.0 * air_padding_mm,
+            2.0 * (h + air_padding_mm),
+        ),
+        materials=base_materials
+        + [
+            Material(
+                name="substrate",
+                kind="dielectric",
+                epsilon_r=relative_permittivity,
+                loss_tangent=loss_tangent,
+            )
+        ],
+        primitives=[
+            Primitive(
+                name="ground",
+                material="pec",
+                kind="box",
+                start=(-ground_l / 2.0, -ground_w / 2.0, 0.0),
+                stop=(ground_l / 2.0, ground_w / 2.0, 0.0),
+                priority=10,
+            ),
+            Primitive(
+                name="substrate",
+                material="substrate",
+                kind="box",
+                start=(-ground_l / 2.0, -ground_w / 2.0, 0.0),
+                stop=(ground_l / 2.0, ground_w / 2.0, h),
+                priority=1,
+            ),
+            Primitive(
+                name="patch",
+                material="pec",
+                kind="box",
+                start=(-length / 2.0, -width / 2.0, h),
+                stop=(length / 2.0, width / 2.0, h),
+                priority=10,
+            ),
+        ],
+        port=Port(
+            kind="lumped",
+            resistance_ohm=target_impedance_ohm,
+            start=(feed_x, 0.0, 0.0),
+            stop=(feed_x, 0.0, h),
+            direction="z",
+        ),
+        assumptions=[
+            "probe-fed rectangular microstrip patch antenna",
+            f"patch length={length:.3f} mm, width={width:.3f} mm, substrate height={h:.3f} mm",
+            f"substrate er={relative_permittivity}, tan_d={loss_tangent}",
+            f"vertical 50-ohm lumped feed offset={feed_off:.3f} mm from radiating edge",
+            "quarter-wave PML_8 airbox boundary around ground and substrate",
+        ],
+        source_urls=[
+            "https://docs.openems.de/en/latest/python/openEMS/Tutorials/Simple_Patch_Antenna.html"
+        ],
+    )
 
 
 def _pifa(

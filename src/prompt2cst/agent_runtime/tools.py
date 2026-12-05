@@ -40,12 +40,19 @@ from ..openems_backend import (
     backend_status,
     build_project,
     execute_project,
+    extract_openems_metrics,
+    patch_dimensions,
     pifa_dimensions,
     sampled_s11_band,
     write_project,
 )
 from ..optimizer.pipeline import OptimizationPipeline, OptimizationPipelineConfig
-from ..optimizer.runner import MockCSTRunner, RealCSTRunner
+from ..optimizer.runner import (
+    MockCSTRunner,
+    OpenEMSRunner,
+    OpenEMSUnavailableError,
+    RealCSTRunner,
+)
 from ..optimizer.schema import (
     FrequencyRange,
     OptimizationGoalConfig,
@@ -572,12 +579,38 @@ def _build_candidate_geometry(
     """Generate parameterized openEMS or DesignIR geometry using existing builders."""
     topo = topology.lower()
     center_ghz = center_hz / 1e9
-    openems_supported = {"pifa", "helix", "yagi_uda", "horn", "vivaldi"}
+    openems_supported = {"patch", "pifa", "helix", "yagi_uda", "horn", "vivaldi"}
 
     if topo in openems_supported:
-        bw_frac = max(0.05, (f_max_ghz - f_min_ghz) / max(1e-6, center_ghz))
+        bw_frac = max(0.05, min(0.95, (f_max_ghz - f_min_ghz) / max(1e-6, center_ghz)))
         kwargs: dict[str, Any] = {"bandwidth_fraction": bw_frac}
-        if topo == "pifa":
+        out_params = dict(params)
+        design_ir_meta: dict[str, Any] = {}
+        if topo == "patch":
+            design = calculate_rectangular_patch(
+                PatchInputs(
+                    frequency_ghz=center_ghz,
+                    feed_impedance_ohm=z0,
+                )
+            )
+            kwargs["patch_length_mm"] = float(params.get("patch_length_mm", design.patch_length_mm))
+            kwargs["patch_width_mm"] = float(params.get("patch_width_mm", design.patch_width_mm))
+            kwargs["substrate_height_mm"] = float(
+                params.get("substrate_height_mm", design.inputs.substrate_height_mm)
+            )
+            feed_off = float(
+                params.get("feed_offset_mm", params.get("inset_depth_mm", design.inset_depth_mm))
+            )
+            kwargs["feed_offset_mm"] = feed_off
+            kwargs["target_impedance_ohm"] = float(z0)
+            out_params.setdefault("feed_width_mm", float(design.feed_width_mm))
+            out_params["inset_depth_mm"] = feed_off
+            dir_ir = patch_to_design_ir(design)
+            design_ir_meta = {
+                "design_ir_topology": dir_ir.project.requested_topology,
+                "geometry_count": len(dir_ir.geometry),
+            }
+        elif topo == "pifa":
             length_scale = float(params.get("pifa_length_scale", 1.0))
             feed_frac = float(params.get("pifa_feed_fraction", 0.22))
             if "radiator_length_mm" in params and "pifa_length_scale" not in params:
@@ -590,12 +623,14 @@ def _build_candidate_geometry(
             kwargs["pifa_feed_fraction"] = feed_frac
         project = build_project(topo, center_hz, **kwargs)
         written = write_project(project, candidate_dir)
-        out_params = dict(params)
         if topo == "pifa":
             dims = pifa_dimensions(project)
             out_params.update(dims)
             out_params["pifa_length_scale"] = kwargs["pifa_length_scale"]
             out_params["pifa_feed_fraction"] = kwargs["pifa_feed_fraction"]
+        elif topo == "patch":
+            dims = patch_dimensions(project)
+            out_params.update(dims)
         return {
             "parameters": out_params,
             "project_dir": str(candidate_dir),
@@ -605,6 +640,7 @@ def _build_candidate_geometry(
                 "family": project.family,
                 "primitive_count": len(project.primitives),
                 "plan_path": written["plan"],
+                **design_ir_meta,
             },
             "backend_family_support": "openems_generator_available",
         }
@@ -734,6 +770,11 @@ def _handle_modify_geometry(
         updated_params.pop("pifa_length_scale", None)
     if "feed_offset_mm" in inp.parameter_updates and "pifa_feed_fraction" not in inp.parameter_updates:
         updated_params.pop("pifa_feed_fraction", None)
+    if current.topology.lower() == "patch":
+        if "inset_depth_mm" in inp.parameter_updates and "feed_offset_mm" not in inp.parameter_updates:
+            updated_params["feed_offset_mm"] = float(inp.parameter_updates["inset_depth_mm"])
+        elif "feed_offset_mm" in inp.parameter_updates and "inset_depth_mm" not in inp.parameter_updates:
+            updated_params["inset_depth_mm"] = float(inp.parameter_updates["feed_offset_mm"])
 
     iteration = len(ctx.state.candidate_history) + 2
     cand_id = f"cand_{iteration:03d}"
@@ -856,28 +897,22 @@ def _handle_run_simulation(
     openems_ready = bool(backend_status().get("available"))
     if mode in {"openems", "auto"} and inp.project_dir and Path(inp.project_dir).is_dir():
         if openems_ready:
-            res = execute_project(inp.project_dir)["result"]
-            freqs = res["frequency_hz"]
-            c_idx = min(range(len(freqs)), key=lambda i: abs(freqs[i] - inp.center_frequency_hz))
-            metrics = {
-                "f_res_ghz": float(res["best_frequency_hz"]) / 1e9,
-                "s11_db": float(res["s11_db"][c_idx]),
-                "best_s11_db": float(res["best_s11_db"]),
-                "z_real": float(res["z_real_ohm"][c_idx]),
-                "z_imag": float(res["z_imag_ohm"][c_idx]),
-                "frequency_hz": freqs,
-                "s11_curve_db": res["s11_db"],
-                "project_sha256": res["project_sha256"],
-                "source_label": "OPENEMS_FDTD",
-            }
-            if "far_field" in res:
-                ff = res["far_field"]
-                metrics["gain_dbi"] = ff.get("realized_gain_dbi")
-                metrics["directivity_dbi"] = ff.get("directivity_dbi")
-                metrics["efficiency_pct"] = ff.get("radiation_efficiency_percent")
+            exec_out = execute_project(inp.project_dir)
+            res = exec_out["result"]
+            metrics = extract_openems_metrics(
+                res,  # type: ignore[arg-type]
+                inp.center_frequency_hz,
+                target_s11_db=float(ctx.state.requirements.get("target_s11_db", -10.0)),
+            )
+            metrics["project_dir"] = str(inp.project_dir)
+            metrics["solver_log"] = str(exec_out.get("solver_log", ""))
             return {"evidence_kind": EvidenceKind.OPENEMS_FDTD.value, "metrics": metrics, "warnings": []}
         elif mode == "openems":
             raise ToolBlockedError("openEMS native solver is not installed/available on this machine.")
+    elif mode == "openems":
+        raise ToolBlockedError(
+            "openEMS simulation requires a generated openEMS project directory for a supported topology."
+        )
 
     if mode == "cst" or (mode == "auto" and ctx.cst_project_path):
         try:
@@ -1072,7 +1107,25 @@ def _handle_run_optimizer(
 
     if ctx.custom_runner is not None:
         runner = ctx.custom_runner
-        exec_mode = "mock"
+        lbl = str(getattr(runner, "label", lambda: "MOCK_SIMULATION")()).upper()
+        exec_mode = (
+            "openems" if "OPENEMS" in lbl else "cst" if "CST" in lbl else "mock"
+        )
+    elif ctx.solver_mode == "openems" or (
+        ctx.solver_mode == "auto" and bool(backend_status().get("available"))
+    ):
+        if not backend_status().get("available"):
+            raise ToolBlockedError(
+                "openEMS native solver or CSXCAD bindings are unavailable; cannot launch openEMS optimizer."
+            )
+        runner = OpenEMSRunner(
+            topology=inp.topology,
+            output_dir=str(ctx.workspace_dir / "openems_opt"),
+            center_freq_ghz=(inp.frequency_min_ghz + inp.frequency_max_ghz) / 2.0,
+            target_impedance_ohm=inp.target_impedance_ohm,
+            target_s11_db=inp.target_s11_db,
+        )
+        exec_mode = "openems"
     elif ctx.solver_mode == "mock":
         runner = MockCSTRunner(
             topology=inp.topology,
@@ -1087,7 +1140,7 @@ def _handle_run_optimizer(
         exec_mode = "cst"
     else:
         raise ToolBlockedError(
-            "OptimizationPipeline requires an active solver runner (CST project or explicit mock mode)."
+            "OptimizationPipeline requires an active solver runner (openEMS, CST project, or explicit mock mode)."
         )
 
     bounds = [
@@ -1164,7 +1217,9 @@ def _handle_run_optimizer(
         pipeline.cache.close()
 
     ev_kind = (
-        EvidenceKind.CST_SIMULATION.value
+        EvidenceKind.OPENEMS_FDTD.value
+        if exec_mode == "openems"
+        else EvidenceKind.CST_SIMULATION.value
         if exec_mode == "cst"
         else EvidenceKind.MOCK_SIMULATION.value
     )

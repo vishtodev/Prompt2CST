@@ -372,3 +372,152 @@ class RealCSTRunner(CSTRunnerBase):
 
 class CSTResultUnavailableError(RuntimeError):
     """Raised when a CST execution lacks a required verified output."""
+
+
+class OpenEMSUnavailableError(RuntimeError):
+    """Raised when openEMS native solver or CSXCAD bindings are unavailable."""
+
+
+@dataclass
+class OpenEMSRunner(CSTRunnerBase):
+    """Real full-wave openEMS FDTD simulation runner.
+
+    Generates inspectable ``openems_plan.json`` and ``run_openems.py`` files in
+    ``output_dir``, verifies native solver availability (never substituting mock
+    physics when unavailable), executes FDTD, and parses genuine ``results.json``
+    outputs labeled ``OPENEMS_FDTD``.
+    """
+
+    topology: str = "patch"
+    output_dir: str = "outputs/openems_runs"
+    center_freq_ghz: float | None = None
+    target_impedance_ohm: float = 50.0
+    target_s11_db: float = -10.0
+    mesh_refinement_factor: float = 1.0
+    bandwidth_fraction: float = 0.20
+    include_far_field: bool = False
+    timeout_seconds: int = 1800
+    minimum_free_bytes: int = 2_000_000_000
+    solver_settings: dict[str, Any] = field(default_factory=dict)
+
+    def label(self) -> str:
+        return "OPENEMS_FDTD"
+
+    def cache_identity(self) -> str:
+        import json
+
+        settings_str = json.dumps(self.solver_settings, sort_keys=True)
+        return (
+            f"{self.label()}|topology={self.topology}|mesh={self.mesh_refinement_factor}"
+            f"|bw_frac={self.bandwidth_fraction}|nf2ff={self.include_far_field}"
+            f"|z0={self.target_impedance_ohm}|settings={settings_str}"
+        )
+
+    def build_project_for_parameters(
+        self,
+        parameters: dict[str, float],
+        freq_min_ghz: float = 2.0,
+        freq_max_ghz: float = 3.0,
+    ) -> Any:
+        from ..openems_backend import C0, build_project
+
+        center_ghz = (
+            self.center_freq_ghz
+            if self.center_freq_ghz is not None
+            else (freq_min_ghz + freq_max_ghz) / 2.0
+        )
+        center_hz = center_ghz * 1e9
+        bw_frac = (
+            max(0.05, min(0.95, (freq_max_ghz - freq_min_ghz) / max(1e-6, center_ghz)))
+            if freq_max_ghz > freq_min_ghz
+            else self.bandwidth_fraction
+        )
+        kwargs: dict[str, Any] = {
+            "bandwidth_fraction": bw_frac,
+            "include_far_field": self.include_far_field,
+            "mesh_refinement_factor": self.mesh_refinement_factor,
+        }
+        topo = self.topology.strip().lower()
+        if topo == "patch":
+            if "patch_length_mm" in parameters:
+                kwargs["patch_length_mm"] = float(parameters["patch_length_mm"])
+            if "patch_width_mm" in parameters:
+                kwargs["patch_width_mm"] = float(parameters["patch_width_mm"])
+            if "substrate_height_mm" in parameters:
+                kwargs["substrate_height_mm"] = float(parameters["substrate_height_mm"])
+            feed = parameters.get("feed_offset_mm", parameters.get("inset_depth_mm"))
+            if feed is not None:
+                kwargs["feed_offset_mm"] = float(feed)
+            if "relative_permittivity" in parameters or "er" in parameters:
+                kwargs["relative_permittivity"] = float(
+                    parameters.get("relative_permittivity", parameters.get("er", 4.3))
+                )
+            if "loss_tangent" in parameters or "tan_d" in parameters:
+                kwargs["loss_tangent"] = float(
+                    parameters.get("loss_tangent", parameters.get("tan_d", 0.02))
+                )
+            kwargs["target_impedance_ohm"] = float(self.target_impedance_ohm)
+        elif topo == "pifa":
+            length_scale = float(parameters.get("pifa_length_scale", 1.0))
+            feed_frac = float(parameters.get("pifa_feed_fraction", 0.22))
+            if "radiator_length_mm" in parameters and "pifa_length_scale" not in parameters:
+                ref_len = 0.64 * (C0 / center_hz * 1000.0 / 4.0)
+                length_scale = float(parameters["radiator_length_mm"]) / ref_len
+            if "feed_offset_mm" in parameters and "pifa_feed_fraction" not in parameters:
+                ref_len = 0.64 * (C0 / center_hz * 1000.0 / 4.0) * length_scale
+                feed_frac = float(parameters["feed_offset_mm"]) / max(1e-6, ref_len)
+            kwargs["pifa_length_scale"] = length_scale
+            kwargs["pifa_feed_fraction"] = feed_frac
+
+        return build_project(topo, center_hz, **kwargs)
+
+    def prepare_project(
+        self,
+        parameters: dict[str, float],
+        freq_min_ghz: float = 2.0,
+        freq_max_ghz: float = 3.0,
+    ) -> tuple[Any, Any, dict[str, str]]:
+        from pathlib import Path
+        from ..openems_backend import write_project
+
+        project = self.build_project_for_parameters(parameters, freq_min_ghz, freq_max_ghz)
+        cand_dir = Path(self.output_dir).resolve() / f"candidate_{project.canonical_sha256[:12]}"
+        written = write_project(project, cand_dir)
+        return project, cand_dir, written
+
+    def run(
+        self,
+        parameters: dict[str, float],
+        freq_min_ghz: float = 2.0,
+        freq_max_ghz: float = 3.0,
+    ) -> dict[str, float]:
+        from ..openems_backend import (
+            backend_status,
+            execute_project,
+            extract_openems_metrics,
+        )
+
+        project, cand_dir, _written = self.prepare_project(parameters, freq_min_ghz, freq_max_ghz)
+        status = backend_status()
+        if not status.get("available"):
+            raise OpenEMSUnavailableError(
+                "openEMS solver or CSXCAD Python bindings are not available on this host. "
+                "Project files were prepared without fabricating simulation outputs: "
+                f"{cand_dir}"
+            )
+
+        exec_out = execute_project(
+            cand_dir,
+            timeout_seconds=self.timeout_seconds,
+            minimum_free_bytes=self.minimum_free_bytes,
+        )
+        center_hz = (project.frequency_min_hz + project.frequency_max_hz) / 2.0
+        metrics = extract_openems_metrics(
+            exec_out["result"],  # type: ignore[arg-type]
+            center_hz,
+            target_s11_db=self.target_s11_db,
+        )
+        metrics["project_dir"] = str(cand_dir)
+        metrics["solver_log"] = str(exec_out.get("solver_log", ""))
+        metrics["execution_id"] = f"openems-{project.canonical_sha256[:12]}"
+        return metrics  # type: ignore[return-value]

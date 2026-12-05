@@ -138,7 +138,7 @@ def create_parser() -> argparse.ArgumentParser:
         help="Generate a deterministic openEMS project without inventing results",
     )
     openems_parser.add_argument(
-        "family", choices=("pifa", "helix", "yagi", "horn", "vivaldi")
+        "family", choices=("patch", "pifa", "helix", "yagi", "horn", "vivaldi")
     )
     openems_parser.add_argument("--freq", type=float, required=True, help="Centre GHz")
     openems_parser.add_argument("--bandwidth", type=float, default=0.20)
@@ -198,6 +198,19 @@ def create_parser() -> argparse.ArgumentParser:
     domain_parser.add_argument("project_dir")
     domain_parser.add_argument("--factor", type=float, default=1.25)
     domain_parser.add_argument("--timeout", type=int, default=1200)
+
+    patch_exp_parser = subparsers.add_parser(
+        "openems-patch-experiment",
+        help="Run or prepare a reproducible baseline-vs-modified openEMS microstrip patch optimization experiment",
+    )
+    patch_exp_parser.add_argument("--freq", type=float, default=2.45, help="Target frequency in GHz (default: 2.45)")
+    patch_exp_parser.add_argument("--output-dir", default="outputs/openems_patch_experiment")
+    patch_exp_parser.add_argument("--target-s11", type=float, default=-10.0)
+    patch_exp_parser.add_argument("--impedance", type=float, default=50.0)
+    patch_exp_parser.add_argument("--mesh-refinement", type=float, default=1.0)
+    patch_exp_parser.add_argument("--max-runs", type=int, default=5)
+    patch_exp_parser.add_argument("--timeout", type=int, default=1200)
+    patch_exp_parser.add_argument("--json", action="store_true", help="Print machine-readable JSON summary")
 
     link_parser = subparsers.add_parser(
         "cst-dipole-link",
@@ -424,6 +437,46 @@ def main(args: list[str] | None = None) -> int:
             print(f"openEMS domain check stopped: {exc}", file=sys.stderr)
             return 1
         print(json.dumps(result, indent=2))
+        return 0
+
+    if parsed.command == "openems-patch-experiment":
+        from .openems_experiment import run_openems_patch_experiment
+
+        try:
+            result = run_openems_patch_experiment(
+                center_frequency_hz=parsed.freq * 1e9,
+                output_dir=parsed.output_dir,
+                target_s11_db=parsed.target_s11,
+                target_impedance_ohm=parsed.impedance,
+                mesh_refinement_factor=parsed.mesh_refinement,
+                timeout_seconds=parsed.timeout,
+                max_runs=parsed.max_runs,
+            )
+        except (FileNotFoundError, RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
+            print(f"openEMS patch experiment failed: {exc}", file=sys.stderr)
+            return 1
+        if parsed.json:
+            print(json.dumps(result, indent=2))
+        else:
+            print(f"=== openEMS Patch Experiment ({result['status']}) ===")
+            print(f"Source: {result['source']} | Executed real solver: {result['executed_real_solver']}")
+            print(f"Prepared candidates: {len(result.get('prepared_candidates', []))}")
+            if result.get("comparison"):
+                c = result["comparison"]
+                print(
+                    f"Baseline ({c['baseline_name']}): score={c['baseline_objective_score']}, "
+                    f"S11={c['baseline_s11_db']} dB, freq_err={c['baseline_freq_error_mhz']} MHz"
+                )
+                print(
+                    f"Best ({c['best_name']}): score={c['best_objective_score']}, "
+                    f"S11={c['best_s11_db']} dB, freq_err={c['best_freq_error_mhz']} MHz | improved={c['improved']}"
+                )
+            else:
+                print("NOTICE: Native openEMS / CSXCAD bindings are unavailable on this host.")
+                print("Inspectable openEMS inputs were written without fabricating EM metrics.")
+                for step in result.get("remaining_setup_requirements", []):
+                    print(f"  - {step}")
+            print(f"Experiment summary: {Path(parsed.output_dir).resolve() / 'experiment_summary.json'}")
         return 0
 
     if parsed.command in {"status", "resume"}:

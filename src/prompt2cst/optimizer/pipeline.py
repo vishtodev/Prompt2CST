@@ -69,13 +69,21 @@ class OptimizationPipeline:
             self.output_dir = Path(output_dir or "outputs")
             self.topology = topology
             self.bounds = []
-            self.execution_mode = "cst" if self.runner.label() == "CST_SIMULATION" else "mock"
+            self.execution_mode = (
+                "cst"
+                if self.runner.label() == "CST_SIMULATION"
+                else "openems"
+                if self.runner.label() == "OPENEMS_FDTD"
+                else "mock"
+            )
             self.max_iterations_per_stage = self.goal.max_iterations
 
-        if self.execution_mode not in {"mock", "cst"}:
-            raise ValueError("execution_mode must be 'mock' or 'cst'")
+        if self.execution_mode not in {"mock", "cst", "openems"}:
+            raise ValueError("execution_mode must be 'mock', 'cst', or 'openems'")
         if self.execution_mode == "cst" and self.runner.label() != "CST_SIMULATION":
             raise ValueError("--mode cst requires a CST_SIMULATION runner; mock physics is rejected.")
+        if self.execution_mode == "openems" and self.runner.label() != "OPENEMS_FDTD":
+            raise ValueError("--mode openems requires an OPENEMS_FDTD runner; mock physics is rejected.")
 
         self.output_dir.mkdir(parents=True, exist_ok=True)
         self.cache = ResultCache(self.output_dir / "cache.db")
