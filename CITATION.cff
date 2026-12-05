@@ -1,0 +1,25 @@
+cff-version: 1.2.0
+title: "Prompt2CST: Autonomous AI Engineering Runtime and Safe EM Compiler for Antenna Design"
+message: "If you use Prompt2CST in research or engineering workflows, please cite it using the metadata below."
+type: software
+version: "0.5.0b1"
+repository-code: "https://github.com/vishtodev/Prompt2CST"
+authors:
+  - family-names: "Kumar J"
+    given-names: "Mithun"
+  - family-names: "R"
+    given-names: "Vishal"
+keywords:
+  - antenna design
+  - computational electromagnetics
+  - autonomous agent
+  - CST Studio Suite
+  - openEMS
+  - surrogate modeling
+  - MCP
+abstract: >
+  Prompt2CST is an engineering-first antenna design platform combining
+  deterministic RF synthesis, strict Pydantic DesignIR compilation, an
+  autonomous observe-decide-execute-checkpoint Antenna Agent Runtime, adaptive
+  multi-stage optimization, scikit-learn surrogate modeling, and integrations
+  for openEMS and CST Studio Suite 2026.

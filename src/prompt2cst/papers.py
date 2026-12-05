@@ -144,6 +144,8 @@ def _extract_text_from_pdf(pdf_path: Path) -> list[tuple[int, str]]:
         return pages
     except ImportError:
         pass
+    except Exception as exc:
+        logger.warning("PyMuPDF failed to parse %s: %s", pdf_path, exc)
 
     # Try pdfminer
     try:
@@ -155,6 +157,8 @@ def _extract_text_from_pdf(pdf_path: Path) -> list[tuple[int, str]]:
         return pages
     except ImportError:
         pass
+    except Exception as exc:
+        logger.warning("pdfminer failed to parse %s: %s", pdf_path, exc)
 
     logger.warning(
         "No PDF parser available (install PyMuPDF or pdfminer.six). "

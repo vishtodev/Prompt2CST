@@ -1,0 +1,18 @@
+# License Notice
+
+Copyright (c) 2026 Mithun Kumar J and Prompt2CST contributors.
+
+This repository currently has **no open-source license granted**.
+
+The original MIT license file was explicitly removed upstream by the project
+author (see Git commit `db5e8d9`). Until the repository owner explicitly
+publishes a formal open-source license (such as MIT, Apache-2.0, or BSD), all
+rights remain reserved by the respective copyright holders, and no permission
+is implied to redistribute or commercially exploit this code outside explicit
+written authorization from the owner.
+
+Note on scientific and educational inspection:
+- Please attribute the upstream Prompt2CST project (`Mithun Kumar J`) and
+  subsequent contributors when referencing this repository.
+- Check with the repository owner before using, redistributing, or deploying
+  Prompt2CST in commercial or production environments.

@@ -17,9 +17,17 @@ outputs/
 .idea/
 .vscode/
 .pytest_cache/
+.ruff_cache/
+.mypy_cache/
 .coverage
 htmlcov/
 .agent_state/
+agent_workspace/
+workspace/
+dataset_study/
+pifa_search/
+openems_project/
+*.tmp
 *.db
 *.sqlite
 *.sqlite3
