@@ -170,7 +170,7 @@ For Windows openEMS/CSXCAD setup details and Windows Application Control conside
 
 ## 6. Running the Autonomous Antenna Agent CLI
 
-The `prompt2cst agent` command runs the observe-decide-execute-checkpoint loop, writing `agent_checkpoint.json`, `agent_summary.json`, and `agent_report.md` inside `--output-dir`:
+The `prompt2cst agent` command runs the observe-decide-execute-checkpoint loop, writing `agent_checkpoint.json` and `final_report.md` inside `--output-dir` (and printing JSON diagnostics when `--json` is passed):
 
 ### Run in Auto Mode (uses real openEMS/CST if configured, otherwise stops cleanly without fabricating results)
 

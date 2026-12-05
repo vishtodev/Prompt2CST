@@ -11,7 +11,7 @@ Located in `src/prompt2cst/agent_runtime/`, the Antenna Agent Runtime implements
 | `objective.py` | Normalized constraint-aware `evaluate_candidate_objective()` returning `ObjectiveEvaluation`. |
 | `policy.py` | Abstract `DecisionPolicy` protocol and `DeterministicEngineeringPolicy` with 5 adaptive stopping rules and bounded strategy switching. |
 | `verifier.py` | `verify_candidate()` independent requirement, physical, manufacturing, and evidence verification. |
-| `runtime.py` | `AntennaAgentRuntime` loop orchestration, tool trace recording, resume support, `agent_summary.json`, and `agent_report.md` generation. |
+| `runtime.py` | `AntennaAgentRuntime` loop orchestration, tool trace recording, resume support, `agent_checkpoint.json` checkpointing, and `final_report.md` generation. |
 
 ## Registered Engineering Tools (14)
 
