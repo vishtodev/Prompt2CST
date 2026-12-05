@@ -17,6 +17,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+from .agent_runtime import AntennaAgentRuntime, load_task_checkpoint
 from .antenna_knowledge import load_antenna_knowledge_base
 from .architect import RFArchitectureAgent
 from .autonomous import load_spec, project_status, run_design
@@ -229,6 +230,41 @@ def create_parser() -> argparse.ArgumentParser:
     pifa_frequency_parser.add_argument("--stop-after", type=int, help="Stop safely after this completed candidate")
     pifa_frequency_parser.add_argument("--local-refinement", action="store_true", help="Refine an existing partial Stage A result only in the 21.0–22.5 mm neighborhood")
 
+    # agent
+    agent_parser = subparsers.add_parser(
+        "agent",
+        help="Run or resume the observation-driven Antenna Agent Runtime",
+    )
+    agent_parser.add_argument(
+        "request",
+        nargs="*",
+        help="Natural-language antenna design request (omit when using --resume)",
+    )
+    agent_parser.add_argument(
+        "--output-dir", "--project-dir",
+        dest="output_dir",
+        default="agent_workspace",
+        help="Task workspace and checkpoint directory (default: agent_workspace)",
+    )
+    agent_parser.add_argument("--spec", help="Optional local YAML or JSON design specification")
+    agent_parser.add_argument(
+        "--mode",
+        choices=("auto", "openems", "cst", "mock", "none"),
+        default="auto",
+        help="Solver mode: auto (real solver if available), openems, cst, mock (synthetic demo), or none",
+    )
+    agent_parser.add_argument("--project-path", help="Parameterized CST project path required for --mode cst")
+    agent_parser.add_argument("--max-simulations", type=int, default=None, help="Maximum EM simulation attempts (default: 10)")
+    agent_parser.add_argument("--max-iterations", type=int, default=None, help="Maximum optimization iterations (default: 10)")
+    agent_parser.add_argument("--max-steps", type=int, default=None, help="Maximum agent tool steps (default: 30)")
+    agent_parser.add_argument("--patience", type=int, default=3, help="Stop after N consecutive insignificant improvements (default: 3)")
+    agent_parser.add_argument("--min-improvement", type=float, default=0.01, help="Minimum objective improvement to reset patience (default: 0.01)")
+    agent_parser.add_argument("--resume", action="store_true", help="Resume a previously checkpointed agent task from --output-dir")
+    agent_parser.add_argument("--add-simulations", type=int, default=0, help="Additional simulations to grant when resuming")
+    agent_parser.add_argument("--add-iterations", type=int, default=0, help="Additional iterations to grant when resuming")
+    agent_parser.add_argument("--add-steps", type=int, default=0, help="Additional steps to grant when resuming")
+    agent_parser.add_argument("--json", action="store_true", help="Print machine-readable JSON summary")
+
     return parser
 
 
@@ -241,6 +277,9 @@ def main(args: list[str] | None = None) -> int:
     if not parsed.command:
         parser.print_help()
         return 0
+
+    if parsed.command == "agent":
+        return _run_agent_cli(parsed)
 
     if parsed.command == "audit-cost":
         guard = CostGuard()
@@ -596,6 +635,118 @@ def main(args: list[str] | None = None) -> int:
         return 0
 
     return 0
+
+
+def _run_agent_cli(parsed: argparse.Namespace) -> int:
+    """Execute or resume an AntennaAgentRuntime task from the CLI."""
+    out_dir = Path(parsed.output_dir)
+    solver_mode = parsed.mode
+    if solver_mode == "cst" and not parsed.project_path:
+        print("agent --mode cst requires --project-path to a parameterized CST project", file=sys.stderr)
+        return 1
+
+    if parsed.resume:
+        try:
+            saved = load_task_checkpoint(out_dir)
+        except (FileNotFoundError, ValueError) as exc:
+            print(f"Cannot resume agent task: {exc}", file=sys.stderr)
+            return 1
+        effective_mode = solver_mode if parsed.mode != "auto" else saved.solver_mode
+        runtime = AntennaAgentRuntime(
+            out_dir,
+            solver_mode=effective_mode,
+            cst_project_path=parsed.project_path,
+        )
+        add_sims = max(0, parsed.add_simulations)
+        add_iters = max(0, parsed.add_iterations)
+        add_steps = max(0, parsed.add_steps)
+        if parsed.max_simulations is not None and parsed.max_simulations > saved.budget.max_simulations:
+            add_sims += parsed.max_simulations - saved.budget.max_simulations
+        if parsed.max_iterations is not None and parsed.max_iterations > saved.optimization_config.max_iterations:
+            add_iters += parsed.max_iterations - saved.optimization_config.max_iterations
+        if parsed.max_steps is not None and parsed.max_steps > saved.budget.max_steps:
+            add_steps += parsed.max_steps - saved.budget.max_steps
+        state = runtime.resume(
+            additional_steps=add_steps,
+            additional_simulations=add_sims,
+            additional_iterations=add_iters,
+        )
+    else:
+        prompt = " ".join(parsed.request).strip()
+        if not prompt:
+            print("Provide an antenna design request or pass --resume.", file=sys.stderr)
+            return 1
+        try:
+            spec = load_spec(parsed.spec) if parsed.spec else None
+        except (FileNotFoundError, ValueError) as exc:
+            print(f"Failed to load spec: {exc}", file=sys.stderr)
+            return 1
+        runtime = AntennaAgentRuntime(
+            out_dir,
+            solver_mode=solver_mode,
+            cst_project_path=parsed.project_path,
+        )
+        state = runtime.run(
+            prompt,
+            spec=spec,
+            max_steps=parsed.max_steps if parsed.max_steps is not None else 30,
+            max_simulations=parsed.max_simulations if parsed.max_simulations is not None else 10,
+            max_iterations=parsed.max_iterations if parsed.max_iterations is not None else 10,
+            patience=parsed.patience,
+            min_improvement=parsed.min_improvement,
+        )
+
+    summary = dict(state.final_report or {})
+    summary.pop("markdown", None)
+    summary["capabilities"] = {
+        name: {
+            "tool_implemented": cap.tool_implemented,
+            "tool_configured": cap.tool_configured,
+            "solver_executable_available": cap.solver_executable_available,
+            "simulation_executed": cap.simulation_executed,
+            "independently_verified": cap.independently_verified,
+            "notes": cap.notes,
+        }
+        for name, cap in state.capabilities.items()
+    }
+    summary["checkpoint"] = str(out_dir.resolve() / "agent_checkpoint.json")
+
+    if parsed.json:
+        print(json.dumps(summary, indent=2))
+    else:
+        print(_format_agent_cli_report(summary))
+    return 0
+
+
+def _format_agent_cli_report(summary: dict) -> str:
+    caps = summary.get("capabilities", {})
+    openems_ready = caps.get("openems", {}).get("solver_executable_available", False)
+    cst_ready = caps.get("cst", {}).get("solver_executable_available", False)
+    ev_kind = summary.get("evidence_kind", "none")
+
+    lines = [
+        f"=== Prompt2CST Antenna Agent ({summary.get('task_id')}) ===",
+        f"Capabilities: planning=READY | openEMS={'READY' if openems_ready else 'UNAVAILABLE'} | CST={'READY' if cst_ready else 'UNAVAILABLE'}",
+    ]
+    if ev_kind == "mock_simulation":
+        lines.append("NOTICE: Running in MOCK demonstration mode (synthetic closed-form physics, NOT real EM simulation).")
+    elif not openems_ready and not cst_ready and ev_kind in {"none", "analytical_estimate"}:
+        lines.append("NOTICE: No native EM solver (openEMS/CST) is installed. Analytical/geometry checks completed without fabricating simulation; use '--mode mock' for an offline demonstration.")
+
+    lines.extend([
+        f"Status: {summary.get('status')} | Stop classification: {summary.get('stop_classification')}",
+        f"Stopping reason: {summary.get('stop_reason')}",
+        f"Best candidate: {summary.get('best_candidate_id')} | Best objective score: {summary.get('best_objective_score')}",
+        f"Best parameters: {json.dumps(summary.get('best_parameters', {}), sort_keys=True)}",
+        f"Simulations: {summary.get('simulations_attempted', 0)} attempted, {summary.get('successful_simulations', 0)} successful | Iterations: {summary.get('iterations', 0)}",
+        f"Satisfied specs: {summary.get('satisfied_specifications', [])}",
+        f"Unsatisfied specs: {summary.get('unsatisfied_specifications', [])}",
+        f"Unavailable metrics: {summary.get('unavailable_specifications', [])}",
+        f"Evidence kind: {ev_kind} | Independently verified: {summary.get('independently_verified')} ({summary.get('verification_status')})",
+        f"Checkpoint: {summary.get('checkpoint')}",
+        f"Report: {summary.get('report_path')}",
+    ])
+    return "\n".join(lines)
 
 
 if __name__ == "__main__":
