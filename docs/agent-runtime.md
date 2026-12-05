@@ -6,12 +6,12 @@ Located in `src/prompt2cst/agent_runtime/`, the Antenna Agent Runtime implements
 
 | Module | Responsibilities |
 | --- | --- |
-| `state.py` | `AntennaTaskState`, `AgentBudget`, `OptimizationConfig`, `OptimizationTracker`, `CapabilityStatus`, `VerificationReport`, atomic JSON checkpointing (`save_task_checkpoint`, `load_task_checkpoint`). |
+| `state.py` | `AntennaTaskState`, `AgentBudget`, `OptimizationConfig`, `OptimizationTracker`, `CapabilityStatus`, `ExecutionTraceEntry`, `EvaluationSummary`, atomic JSON checkpointing (`save_task_checkpoint`, `load_task_checkpoint`). |
 | `tools.py` | `ToolRegistry` wrapping **14 engineering tools** and `probe_capabilities()` for honest host runtime detection. |
 | `objective.py` | Normalized constraint-aware `evaluate_candidate_objective()` returning `ObjectiveEvaluation`. |
 | `policy.py` | Abstract `DecisionPolicy` protocol and `DeterministicEngineeringPolicy` with 5 adaptive stopping rules and bounded strategy switching. |
 | `verifier.py` | `verify_candidate()` independent requirement, physical, manufacturing, and evidence verification. |
-| `runtime.py` | `AntennaAgentRuntime` loop orchestration, tool trace recording, resume support, `agent_checkpoint.json` checkpointing, and `final_report.md` generation. |
+| `runtime.py` | `AntennaAgentRuntime` loop orchestration, JSONL trace logging (`agent_trace.jsonl`), resume support, `agent_checkpoint.json`, `evaluation_summary.json`, and `final_report.md` generation. |
 
 ## Registered Engineering Tools (14)
 

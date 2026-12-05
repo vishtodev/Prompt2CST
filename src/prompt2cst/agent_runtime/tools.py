@@ -1106,6 +1106,48 @@ def _handle_run_optimizer(
         early_stop_s11_db=inp.target_s11_db,
     )
     budget_iters = min(inp.max_iterations, max(1, ctx.state.budget.remaining_simulations))
+    remaining_sims = max(1, ctx.state.budget.remaining_simulations)
+
+    class _BudgetBoundedRunner:
+        def __init__(self, inner: Any, max_calls: int) -> None:
+            self._inner = inner
+            self._max_calls = max_calls
+            self.actual_calls = 0
+            self._local_cache: dict[tuple[tuple[str, float], ...], dict[str, float]] = {}
+
+        def label(self) -> str:
+            return str(getattr(self._inner, "label", lambda: "MOCK_SIMULATION")())
+
+        def cache_identity(self) -> str:
+            return str(getattr(self._inner, "cache_identity", self.label)())
+
+        def run(
+            self,
+            parameters: dict[str, float],
+            freq_min_ghz: float = 2.0,
+            freq_max_ghz: float = 3.0,
+        ) -> dict[str, float]:
+            key = tuple(sorted((k, round(float(v), 6)) for k, v in parameters.items()))
+            if key in self._local_cache:
+                return dict(self._local_cache[key])
+            if self.actual_calls >= self._max_calls:
+                return {
+                    "f_res_ghz": 0.0,
+                    "z_real": 0.0,
+                    "z_imag": 0.0,
+                    "s11_db": 0.0,
+                    "bandwidth_mhz": 0.0,
+                    "is_feasible": 0.0,
+                    "infeasible": 1.0,
+                    "infeasibility_reasons": ["Simulation budget limit reached during optimizer sweep."],
+                    "source_label": "INFEASIBLE_GEOMETRY",
+                }
+            self.actual_calls += 1
+            res = dict(self._inner.run(parameters, freq_min_ghz, freq_max_ghz))
+            self._local_cache[key] = res
+            return dict(res)
+
+    bounded_runner = _BudgetBoundedRunner(runner, remaining_sims)
     cfg = OptimizationPipelineConfig(
         project_name=ctx.state.task_id,
         topology_name=inp.topology,
@@ -1115,7 +1157,7 @@ def _handle_run_optimizer(
         max_iterations=budget_iters,
         execution_mode=exec_mode,
     )
-    pipeline = OptimizationPipeline(cfg, runner=runner)
+    pipeline = OptimizationPipeline(cfg, runner=bounded_runner)
     try:
         res = pipeline.run(initial_params=inp.initial_parameters)
     finally:
@@ -1129,7 +1171,7 @@ def _handle_run_optimizer(
     return {
         "best_parameters": {k: float(v) for k, v in res["best_parameters"].items()},
         "final_metrics": res["final"]["result"],
-        "total_simulations": int(res["total_simulations"]),
+        "total_simulations": max(1, min(remaining_sims, bounded_runner.actual_calls or int(res["total_simulations"]))),
         "evidence_kind": ev_kind,
     }
 

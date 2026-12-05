@@ -249,6 +249,54 @@ class AntennaTaskState(StrictRuntimeModel):
 
 
 CHECKPOINT_FILENAME = "agent_checkpoint.json"
+TRACE_FILENAME = "agent_trace.jsonl"
+EVALUATION_FILENAME = "evaluation_summary.json"
+SUPPORTED_SCHEMA_VERSIONS = {"1.0"}
+
+
+class ExecutionTraceEntry(StrictRuntimeModel):
+    """Single structured step record persisted to ``agent_trace.jsonl``."""
+
+    step: int
+    timestamp: str = Field(default_factory=lambda: datetime.now(UTC).isoformat())
+    action_kind: Literal["call_tool", "stop"]
+    decision_reason: str = ""
+    tool_name: str | None = None
+    tool_status: Literal["success", "error", "blocked", "skipped", "stopped"] | None = None
+    duration_seconds: float = 0.0
+    candidate_id: str | None = None
+    objective_score: float | None = None
+    stop_classification: StopClassification = "not_stopped"
+    evidence_kind: str = "none"
+    observation_summary: str = ""
+    inputs: dict[str, Any] = Field(default_factory=dict)
+
+
+class EvaluationSummary(StrictRuntimeModel):
+    """Compact machine-readable task evaluation written to ``evaluation_summary.json``."""
+
+    task_id: str
+    original_request: str
+    solver_mode: str
+    task_completed: bool
+    status: str
+    stop_classification: StopClassification
+    stop_reason: str
+    constraints_satisfied: list[str] = Field(default_factory=list)
+    constraints_unsatisfied: list[str] = Field(default_factory=list)
+    constraints_unavailable: list[str] = Field(default_factory=list)
+    tool_calls: int = 0
+    simulation_attempts: int = 0
+    successful_simulations: int = 0
+    iterations: int = 0
+    best_candidate_id: str | None = None
+    best_objective_score: float | None = None
+    best_parameters: dict[str, float] = Field(default_factory=dict)
+    evidence_kind: str = "none"
+    independently_verified: bool = False
+    verification_status: str = VerificationStatus.NOT_VERIFIED.value
+    checkpoint_version: int = 0
+    artifacts: dict[str, str] = Field(default_factory=dict)
 
 
 def save_task_checkpoint(workspace_dir: str | Path, state: AntennaTaskState) -> Path:
@@ -278,4 +326,17 @@ def load_task_checkpoint(workspace_dir: str | Path) -> AntennaTaskState:
     target = Path(workspace_dir).resolve() / CHECKPOINT_FILENAME
     if not target.is_file():
         raise FileNotFoundError(f"Agent checkpoint not found: {target}")
-    return AntennaTaskState.model_validate_json(target.read_text(encoding="utf-8"))
+    raw = target.read_text(encoding="utf-8")
+    try:
+        payload = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Corrupted agent checkpoint JSON at {target}: {exc}") from exc
+    if not isinstance(payload, dict):
+        raise ValueError(f"Invalid agent checkpoint root object at {target}")
+    schema_version = payload.get("schema_version")
+    if schema_version not in SUPPORTED_SCHEMA_VERSIONS:
+        raise ValueError(
+            f"Unsupported agent checkpoint schema_version={schema_version!r} "
+            f"(supported: {sorted(SUPPORTED_SCHEMA_VERSIONS)})"
+        )
+    return AntennaTaskState.model_validate(payload)

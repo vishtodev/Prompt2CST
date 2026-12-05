@@ -10,12 +10,15 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from prompt2cst.agent_runtime import (
+    EVALUATION_FILENAME,
+    TRACE_FILENAME,
     AntennaAgentRuntime,
     DesignCandidateRecord,
     EvidenceKind,
     OptimizationConfig,
     VerificationStatus,
     evaluate_candidate_objective,
+    load_task_checkpoint,
 )
 from prompt2cst.cli import main as cli_main
 
@@ -336,6 +339,82 @@ class AdaptiveOptimizationAndCLITests(unittest.TestCase):
             payload_res = json.loads(out_resume.getvalue())
             self.assertGreaterEqual(payload_res["simulations_attempted"], payload_mock["simulations_attempted"])
             self.assertFalse(payload_res["independently_verified"])
+
+    def test_10_trace_jsonl_evaluation_summary_and_checkpoint_validation(self) -> None:
+        with TemporaryDirectory() as tmpdir:
+            work = Path(tmpdir) / "trace_ws"
+            out = io.StringIO()
+            with redirect_stdout(out):
+                code = cli_main([
+                    "demo",
+                    "--output-dir", str(work),
+                    "--json",
+                ])
+            self.assertEqual(code, 0)
+            payload = json.loads(out.getvalue())
+            self.assertEqual(payload["demo_mode"], "MOCK_SIMULATION")
+            self.assertTrue(payload["resume_demonstrated"])
+            self.assertEqual(payload["phase_a_checkpoint_pause"]["stop_classification"], "budget_exhausted")
+
+            eval_path = work / EVALUATION_FILENAME
+            trace_path = work / TRACE_FILENAME
+            self.assertTrue(eval_path.is_file())
+            self.assertTrue(trace_path.is_file())
+            self.assertTrue((work / "agent_checkpoint.json").is_file())
+            self.assertTrue((work / "final_report.md").is_file())
+
+            eval_data = json.loads(eval_path.read_text(encoding="utf-8"))
+            self.assertTrue(eval_data["task_completed"])
+            self.assertEqual(eval_data["stop_classification"], "requirements_satisfied")
+            self.assertEqual(eval_data["evidence_kind"], "mock_simulation")
+            self.assertFalse(eval_data["independently_verified"])
+            self.assertEqual(eval_data["verification_status"], "MOCK_SIMULATED_ONLY")
+
+            lines = [json.loads(line) for line in trace_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+            self.assertGreaterEqual(len(lines), 12)
+            self.assertIn("budget_exhausted", [entry["stop_classification"] for entry in lines])
+            self.assertEqual(lines[-1]["action_kind"], "stop")
+            self.assertEqual(lines[-1]["stop_classification"], "requirements_satisfied")
+
+            # Verify invalid checkpoint schema version raises clear ValueError
+            ckpt = json.loads((work / "agent_checkpoint.json").read_text(encoding="utf-8"))
+            ckpt["schema_version"] = "999.0"
+            (work / "agent_checkpoint.json").write_text(json.dumps(ckpt), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "schema_version"):
+                load_task_checkpoint(work)
+
+    def test_11_demo_cli_human_output_prominently_labels_mock(self) -> None:
+        with TemporaryDirectory() as tmpdir:
+            work = Path(tmpdir) / "human_demo"
+            out = io.StringIO()
+            with redirect_stdout(out):
+                code = cli_main([
+                    "demo",
+                    "--output-dir", str(work),
+                    "--no-resume",
+                ])
+            self.assertEqual(code, 0)
+            rendered = out.getvalue()
+            self.assertIn("MOCK SIMULATION MODE", rendered)
+            self.assertIn("MOCK_SIMULATED_ONLY", rendered)
+            self.assertIn("Compact Evaluation Summary", rendered)
+            self.assertIn("diagnoses=['frequency_mismatch', 'reactive_mismatch']", rendered)
+
+    def test_12_run_optimizer_respects_remaining_simulation_budget(self) -> None:
+        with TemporaryDirectory() as tmpdir:
+            rt = AntennaAgentRuntime(tmpdir, solver_mode="mock")
+            state = rt.run(
+                "Design a 2.45 GHz center-fed dipole antenna with S11 <= -10 dB",
+                max_steps=40,
+                max_simulations=5,
+                max_iterations=8,
+                patience=2,
+                min_improvement=0.05,
+                max_strategy_switches=1,
+            )
+            self.assertLessEqual(state.budget.simulation_attempts, state.budget.max_simulations + 1)
+            self.assertLessEqual(state.budget.simulations_used, 6)
+            self.assertFalse(state.optimization_tracker.stop_classification == "not_stopped")
 
 
 if __name__ == "__main__":

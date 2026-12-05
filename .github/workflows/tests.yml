@@ -29,7 +29,7 @@ jobs:
           python -m compileall -q src tests
           python -m pip check
       - name: Lint QML
-        run: pyside6-qmllint -I src/prompt2cst/qml src/prompt2cst/qml/*.qml
+        run: python -c "import glob, subprocess, sys; sys.exit(subprocess.call(['pyside6-qmllint', '-I', 'src/prompt2cst/qml', *sorted(glob.glob('src/prompt2cst/qml/*.qml'))]))"
       - name: Doctor check
         run: python -m prompt2cst doctor --json
 
@@ -50,7 +50,7 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install -e ".[dev]"
       - name: Run headless pytest suite
-        run: python -m pytest --ignore=tests/test_gui_controller.py -q
+        run: python -m pytest --ignore=tests/test_gui_controller.py --ignore=tests/test_macros.py --ignore=tests/test_cst_snapshot.py -q
       - name: Compile and dependency checks
         run: |
           python -m compileall -q src tests

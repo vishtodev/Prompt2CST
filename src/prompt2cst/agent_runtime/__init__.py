@@ -4,12 +4,17 @@ from .objective import INFEASIBLE_SCORE, ObjectiveEvaluation, evaluate_candidate
 from .policy import DecisionPolicy, DeterministicEngineeringPolicy
 from .runtime import AntennaAgentRuntime
 from .state import (
+    CHECKPOINT_FILENAME,
+    EVALUATION_FILENAME,
+    TRACE_FILENAME,
     AgentAction,
     AgentBudget,
     AntennaTaskState,
     CapabilityStatus,
     DesignCandidateRecord,
+    EvaluationSummary,
     EvidenceKind,
+    ExecutionTraceEntry,
     OptimizationConfig,
     OptimizationIterationRecord,
     OptimizationTracker,
@@ -32,6 +37,9 @@ from .tools import (
 from .verifier import verify_candidate
 
 __all__ = [
+    "CHECKPOINT_FILENAME",
+    "EVALUATION_FILENAME",
+    "TRACE_FILENAME",
     "AgentAction",
     "AgentBudget",
     "AgentTool",
@@ -41,7 +49,9 @@ __all__ = [
     "DecisionPolicy",
     "DesignCandidateRecord",
     "DeterministicEngineeringPolicy",
+    "EvaluationSummary",
     "EvidenceKind",
+    "ExecutionTraceEntry",
     "INFEASIBLE_SCORE",
     "ObjectiveEvaluation",
     "OptimizationConfig",

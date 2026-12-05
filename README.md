@@ -20,6 +20,25 @@ Prompt2CST is evolving from a prompt-to-CST desktop workspace (`PySide6`/QML + F
 - Diagnose impedance, resonance, and bandwidth failure modes from observed S-parameters.
 - Adaptively optimize geometry, train data-backed surrogate models across simulated configurations, and independently verify the final candidate with a reproducible engineering report.
 
+### What Makes This an Agentic AI System
+
+Unlike a single-pass LLM prompt wrapper, `AntennaAgentRuntime` runs a **closed-loop stateful decision process**:
+- **State & Memory**: Maintains `AntennaTaskState` (structured requirements, candidate genealogy, tool history, optimization metrics, host capability truth) with atomic checkpoint/resume (`agent_checkpoint.json`).
+- **Dynamic Tool Selection**: `DeterministicEngineeringPolicy` selects from **14 typed tools** in `ToolRegistry` per step based on runtime observations (spec errors, geometry warnings, off-resonance detuning, impedance mismatch, or stalled convergence).
+- **Bounded Strategy Adaptation**: Tracks improvement vs. `min_improvement` and `patience`, executes observation-driven geometry updates (`inspect_or_modify_geometry`), and switches strategies (`run_optimizer`) within strict simulation budgets.
+- **Independent Self-Verification & Safety Guardrails**: Verifies candidates independently (`verify_candidate`) and enforces strict provenance separation (`VERIFIED_SIMULATION` vs. `MOCK_SIMULATED_ONLY` vs. `ESTIMATED_ONLY`).
+
+### AI Engineering Concepts Demonstrated
+
+- **Typed Tool Calling & Schema Enforcement**: Strict Pydantic v2 `StrictRuntimeModel` (`extra="forbid"`) input/output contracts across all 14 tools, preventing silent schema drift.
+- **Persistent Checkpointing & Resumable Execution**: Atomic temp-file checkpoint swaps (`schema_version`-validated) plus append-only `agent_trace.jsonl` observability and `evaluation_summary.json` scorecards.
+- **Multi-Metric Objective Design & Feasibility Gating**: Normalized constraint-aware scoring (`INFEASIBLE_SCORE = 1e9` for broken geometries) prevents single-metric reward hacking.
+- **Adaptive Stopping & Budget Guards**: `OptimizationConfig`/`OptimizationTracker` and `_BudgetBoundedRunner` enforce hard simulation caps even across nested optimization loops.
+- **Leakage-Safe Surrogate Evaluation**: `AntennaSurrogate` (`scikit-learn`) uses `GroupShuffleSplit` by `configuration_id` against a `DummyRegressor` baseline so repeated geometry sweeps cannot leak across splits.
+- **Deterministic Compiler Trust Boundary**: Separates untrusted natural-language parsing from deterministic EM CAD generation (`DesignIR` + SHA-256 plan approval).
+
+Technical overview for AI engineers: [docs/ai-agent-project-brief.md](docs/ai-agent-project-brief.md)
+
 ---
 
 ## 2. Current Implementation Status
@@ -168,9 +187,57 @@ For Windows openEMS/CSXCAD setup details and Windows Application Control conside
 
 ---
 
-## 6. Running the Autonomous Antenna Agent CLI
+## 6. Running the Reproducible Agent Demo & CLI
 
-The `prompt2cst agent` command runs the observe-decide-execute-checkpoint loop, writing `agent_checkpoint.json` and `final_report.md` inside `--output-dir` (and printing JSON diagnostics when `--json` is passed):
+### One-Command Agent Showcase (`prompt2cst demo`)
+
+Run the self-contained deterministic demo (no API keys or external EM solvers needed; uses explicit `MOCK_SIMULATION` synthetic physics and demonstrates **two-phase checkpoint save + resume**):
+
+```bash
+python -m prompt2cst demo
+```
+
+This writes `agent_trace.jsonl`, `evaluation_summary.json`, `agent_checkpoint.json`, and `final_report.md` into `outputs/agent_demo/` (pass `--no-resume` for a single pass, or `--json` for structured JSON).
+
+<details>
+<summary>Sample captured output from <code>python -m prompt2cst demo</code> (abbreviated trace + evaluation summary)</summary>
+
+```text
+Prompt2CST — Autonomous Antenna Agent Runtime Demo
+WARNING: MOCK SIMULATION MODE (SYNTHETIC CLOSED-FORM PHYSICS — NOT REAL EM)
+Goal: Design a 2.45 GHz rectangular patch antenna with S11 <= -10 dB
+
+--- Phase A (Bounded Initial Run -> Checkpoint Pause) ---
+Paused at checkpoint v11: status=stopped_budget (budget_exhausted), iter=1, best=cand_001 (score=2.627428)
+--- Phase B (Resumed From agent_checkpoint.json with +5 simulations) ---
+
+[Step 06] run_em_simulation [success] cand=cand_001
+          Observation: evidence=mock_simulation, f_res=2.5809 GHz, s11=-6.94 dB, Zin=48.16+49.40j ohm
+[Step 08] analyze_impedance_bandwidth [success] cand=cand_001 | score=2.6274
+          Observation: Z_err=49.4343 ohm, vswr=2.6349, bw=221.2 MHz, diagnoses=['frequency_mismatch', 'reactive_mismatch'], score=2.627428
+[Stop @ 09] STOP (budget_exhausted) [stopped] cand=cand_001 | score=2.6274
+[Step 10] inspect_or_modify_geometry [success] cand=cand_003
+          Decision:    Resonance (2.581 GHz) is above target (2.450 GHz); increase patch_length_mm from 28.81 to 30.35 mm.
+[Step 12] run_em_simulation [success] cand=cand_003
+          Observation: evidence=mock_simulation, f_res=2.4983 GHz, s11=-15.91 dB, Zin=68.84-2.80j ohm
+[Step 15] verify_design [success] cand=cand_003 | score=0.2124
+          Observation: status=MOCK_SIMULATED_ONLY, simulated_verified=False
+[Stop @ 15] STOP (requirements_satisfied) [stopped] cand=cand_003 | score=0.2124
+
+--- Compact Evaluation Summary ---
+  Task Completed:          True (status=completed)
+  Constraints Satisfied:   ['valid_geometry', 'target_frequency', 's11', 'impedance_matching']
+  Tool Calls:              15 | Simulations: 2/2 succeeded | Iterations: 2
+  Best Candidate / Score:  cand_003 / 0.212433
+  Stopping Classification: requirements_satisfied
+  Verification Status:     MOCK_SIMULATED_ONLY (independently_verified=False)
+```
+
+</details>
+
+### Full Agent CLI (`prompt2cst agent`)
+
+The `prompt2cst agent` command runs the observe-decide-execute-checkpoint loop, writing `agent_checkpoint.json`, `agent_trace.jsonl`, `evaluation_summary.json`, and `final_report.md` inside `--output-dir` (and printing JSON diagnostics when `--json` is passed):
 
 ### Run in Auto Mode (uses real openEMS/CST if configured, otherwise stops cleanly without fabricating results)
 

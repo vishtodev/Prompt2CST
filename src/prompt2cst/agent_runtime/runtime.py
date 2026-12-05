@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 from pathlib import Path
 from typing import Any, Literal
@@ -10,11 +11,16 @@ from ..surrogate import AntennaSurrogate
 from .objective import evaluate_candidate_objective
 from .policy import DecisionPolicy, DeterministicEngineeringPolicy
 from .state import (
+    CHECKPOINT_FILENAME,
+    EVALUATION_FILENAME,
+    TRACE_FILENAME,
     AgentAction,
     AgentBudget,
     AntennaTaskState,
     DesignCandidateRecord,
+    EvaluationSummary,
     EvidenceKind,
+    ExecutionTraceEntry,
     OptimizationConfig,
     OptimizationIterationRecord,
     ToolExecutionRecord,
@@ -99,8 +105,71 @@ class AntennaAgentRuntime:
             f"max_sims={opt_cfg.max_simulations}, max_iters={opt_cfg.max_iterations}, "
             f"patience={opt_cfg.patience}, min_improvement={opt_cfg.min_improvement})."
         )
+        trace_path = self.workspace_dir / TRACE_FILENAME
+        trace_path.write_text("", encoding="utf-8")
         save_task_checkpoint(self.workspace_dir, state)
         return state
+
+    def _append_trace_entry(self, entry: ExecutionTraceEntry) -> Path:
+        trace_path = self.workspace_dir / TRACE_FILENAME
+        trace_path.parent.mkdir(parents=True, exist_ok=True)
+        with trace_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(entry.model_dump(mode="json"), sort_keys=True) + "\n")
+        return trace_path
+
+    @staticmethod
+    def _summarize_observation(
+        tool_name: str, result: ToolResult, state: AntennaTaskState
+    ) -> str:
+        if result.status != "success":
+            return f"{result.status}: {result.error or 'no detail'}"
+        out = result.output
+        if tool_name == "parse_requirements":
+            req = out.get("requirements", {})
+            f_ghz = float(req.get("center_frequency_hz", 0.0)) / 1e9
+            return (
+                f"Parsed frequency={f_ghz:.3f} GHz, target S11<={req.get('target_s11_db')} dB, "
+                f"topologies={req.get('candidate_topologies', [])}"
+            )
+        if tool_name == "validate_spec":
+            return f"valid={out.get('valid')}, errors={len(out.get('errors', []))}"
+        if tool_name == "analytical_calculations":
+            return (
+                f"selected={out.get('selected_topology')}, "
+                f"lambda={out.get('wavelength_mm')} mm"
+            )
+        if tool_name in {"generate_geometry", "inspect_or_modify_geometry"}:
+            return f"candidate={out.get('candidate_id')}, topology={out.get('topology')}"
+        if tool_name == "validate_geometry":
+            return f"valid={out.get('valid')}, warnings={len(out.get('warnings', []))}"
+        if tool_name == "run_em_simulation":
+            m = out.get("metrics", {})
+            return (
+                f"evidence={out.get('evidence_kind')}, "
+                f"f_res={m.get('f_res_ghz')} GHz, s11={m.get('s11_db')} dB, "
+                f"Zin={m.get('z_real')}{float(m.get('z_imag', 0.0)):+.2f}j ohm"
+            )
+        if tool_name == "analyze_s11_resonance":
+            return (
+                f"f_res={out.get('f_res_ghz')} GHz, "
+                f"err={out.get('resonance_error_mhz')} MHz, "
+                f"s11={out.get('s11_db')} dB, target_met={out.get('target_met')}"
+            )
+        if tool_name == "analyze_impedance_bandwidth":
+            diags = [
+                str(d.get("failure_mode"))
+                for d in out.get("diagnoses", [])
+                if isinstance(d, dict) and d.get("failure_mode")
+            ]
+            score = state.current_candidate.objective_score if state.current_candidate else None
+            return (
+                f"Z_err={out.get('impedance_error_ohm')} ohm, vswr={out.get('vswr')}, "
+                f"bw={out.get('bandwidth_mhz')} MHz, diagnoses={diags}, score={score}"
+            )
+        if tool_name == "verify_design":
+            rep = out.get("report", {})
+            return f"status={rep.get('status')}, simulated_verified={rep.get('simulated_verified')}"
+        return f"Executed {tool_name} successfully."
 
     def save_checkpoint(self, state: AntennaTaskState) -> Path:
         return save_task_checkpoint(self.workspace_dir, state)
@@ -169,6 +238,24 @@ class AntennaAgentRuntime:
                 f"{action.reason}"
             )
             self._finalize_report(state)
+            self._append_trace_entry(
+                ExecutionTraceEntry(
+                    step=state.budget.steps_used,
+                    action_kind="stop",
+                    decision_reason=action.reason,
+                    tool_name=None,
+                    tool_status="stopped",
+                    candidate_id=state.current_candidate.candidate_id if state.current_candidate else None,
+                    objective_score=state.optimization_tracker.best_score,
+                    stop_classification=state.optimization_tracker.stop_classification,
+                    evidence_kind=(
+                        state.current_candidate.evidence_kind.value
+                        if state.current_candidate and state.current_candidate.evidence_kind
+                        else "none"
+                    ),
+                    observation_summary=f"status={state.status}; {action.reason}",
+                )
+            )
             self.save_checkpoint(state)
             return state
 
@@ -205,7 +292,30 @@ class AntennaAgentRuntime:
         # 7. Update task state from tool result
         self._apply_tool_result(state, action, result)
 
-        # 8. Checkpoint immediately after every step
+        # 8. Append structured JSONL trace record & checkpoint
+        cand_after = state.current_candidate
+        self._append_trace_entry(
+            ExecutionTraceEntry(
+                step=step_num,
+                action_kind="call_tool",
+                decision_reason=action.reason,
+                tool_name=action.tool_name,
+                tool_status=result.status,
+                duration_seconds=result.duration_seconds,
+                candidate_id=cand_after.candidate_id if cand_after else None,
+                objective_score=cand_after.objective_score if cand_after else None,
+                stop_classification=state.optimization_tracker.stop_classification,
+                evidence_kind=(
+                    cand_after.evidence_kind.value
+                    if cand_after and cand_after.evidence_kind
+                    else "none"
+                ),
+                observation_summary=self._summarize_observation(
+                    action.tool_name, result, state
+                ),
+                inputs=action.tool_inputs,
+            )
+        )
         self.save_checkpoint(state)
         return state
 
@@ -584,8 +694,51 @@ class AntennaAgentRuntime:
         markdown = "\n".join(lines) + "\n"
         report_path = self.workspace_dir / "final_report.md"
         report_path.write_text(markdown, encoding="utf-8")
+
+        eval_path = self.workspace_dir / EVALUATION_FILENAME
+        trace_path = self.workspace_dir / TRACE_FILENAME
+        ckpt_path = self.workspace_dir / CHECKPOINT_FILENAME
+        eval_summary = EvaluationSummary(
+            task_id=state.task_id,
+            original_request=state.original_request,
+            solver_mode=state.solver_mode,
+            task_completed=(
+                state.status == "completed"
+                and tracker.stop_classification == "requirements_satisfied"
+            ),
+            status=state.status,
+            stop_classification=tracker.stop_classification,
+            stop_reason=state.stop_reason or "",
+            constraints_satisfied=satisfied,
+            constraints_unsatisfied=unsatisfied,
+            constraints_unavailable=unavailable,
+            tool_calls=len(state.tool_history),
+            simulation_attempts=tracker.simulation_attempts,
+            successful_simulations=tracker.successful_simulations,
+            iterations=tracker.iterations_completed,
+            best_candidate_id=best_cand.candidate_id if best_cand else None,
+            best_objective_score=tracker.best_score,
+            best_parameters=dict(best_cand.parameters) if best_cand else {},
+            evidence_kind=ev_kind,
+            independently_verified=sim_verified,
+            verification_status=state.verification_status.value,
+            checkpoint_version=state.checkpoint_version,
+            artifacts={
+                "checkpoint": str(ckpt_path),
+                "trace_jsonl": str(trace_path),
+                "evaluation_summary": str(eval_path),
+                "final_report": str(report_path),
+            },
+        )
+        eval_path.write_text(
+            json.dumps(eval_summary.model_dump(mode="json"), indent=2, sort_keys=True),
+            encoding="utf-8",
+        )
+
         state.final_report = {
             "report_path": str(report_path),
+            "trace_path": str(trace_path),
+            "evaluation_summary_path": str(eval_path),
             "task_id": state.task_id,
             "status": state.status,
             "stop_classification": tracker.stop_classification,
@@ -593,6 +746,7 @@ class AntennaAgentRuntime:
             "best_candidate_id": best_cand.candidate_id if best_cand else None,
             "best_parameters": dict(best_cand.parameters) if best_cand else {},
             "best_objective_score": tracker.best_score,
+            "tool_calls": len(state.tool_history),
             "simulations_attempted": tracker.simulation_attempts,
             "successful_simulations": tracker.successful_simulations,
             "iterations": tracker.iterations_completed,

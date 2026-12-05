@@ -17,7 +17,13 @@ import subprocess
 import sys
 from pathlib import Path
 
-from .agent_runtime import AntennaAgentRuntime, load_task_checkpoint
+from .agent_runtime import (
+    CHECKPOINT_FILENAME,
+    EVALUATION_FILENAME,
+    TRACE_FILENAME,
+    AntennaAgentRuntime,
+    load_task_checkpoint,
+)
 from .antenna_knowledge import load_antenna_knowledge_base
 from .architect import RFArchitectureAgent
 from .autonomous import load_spec, project_status, run_design
@@ -265,6 +271,28 @@ def create_parser() -> argparse.ArgumentParser:
     agent_parser.add_argument("--add-steps", type=int, default=0, help="Additional steps to grant when resuming")
     agent_parser.add_argument("--json", action="store_true", help="Print machine-readable JSON summary")
 
+    # demo
+    demo_parser = subparsers.add_parser(
+        "demo",
+        help="Run a self-contained deterministic Antenna Agent demo (MOCK physics + checkpoint/resume + trace)",
+    )
+    demo_parser.add_argument(
+        "--output-dir", "--project-dir",
+        dest="output_dir",
+        default="outputs/agent_demo",
+        help="Workspace directory for demo trace, checkpoint, summary, and report (default: outputs/agent_demo)",
+    )
+    demo_parser.add_argument(
+        "--no-resume",
+        action="store_true",
+        help="Run in a single pass without demonstrating checkpoint save & resume",
+    )
+    demo_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Print structured JSON output including execution trace and evaluation summary",
+    )
+
     return parser
 
 
@@ -280,6 +308,9 @@ def main(args: list[str] | None = None) -> int:
 
     if parsed.command == "agent":
         return _run_agent_cli(parsed)
+
+    if parsed.command == "demo":
+        return _run_demo_cli(parsed)
 
     if parsed.command == "audit-cost":
         guard = CostGuard()
@@ -744,9 +775,173 @@ def _format_agent_cli_report(summary: dict) -> str:
         f"Unavailable metrics: {summary.get('unavailable_specifications', [])}",
         f"Evidence kind: {ev_kind} | Independently verified: {summary.get('independently_verified')} ({summary.get('verification_status')})",
         f"Checkpoint: {summary.get('checkpoint')}",
+        f"Trace (JSONL): {summary.get('trace_path')}",
+        f"Eval summary: {summary.get('evaluation_summary_path')}",
         f"Report: {summary.get('report_path')}",
     ])
     return "\n".join(lines)
+
+
+DEMO_REQUEST = "Design a 2.45 GHz rectangular patch antenna with S11 <= -10 dB"
+
+
+def _run_demo_cli(parsed: argparse.Namespace) -> int:
+    """Run a reproducible two-phase (checkpoint + resume) Antenna Agent demo in MOCK mode."""
+    out_dir = Path(parsed.output_dir).resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    with_resume = not bool(parsed.no_resume)
+
+    # Clear stale demo artifacts in the target folder so the demonstration is reproducible
+    for fname in (CHECKPOINT_FILENAME, TRACE_FILENAME, EVALUATION_FILENAME, "final_report.md"):
+        fpath = out_dir / fname
+        if fpath.is_file():
+            fpath.unlink()
+
+    runtime = AntennaAgentRuntime(out_dir, solver_mode="mock")
+    phase_a_summary: dict[str, object] | None = None
+
+    if with_resume:
+        phase_a = runtime.run(
+            DEMO_REQUEST,
+            max_steps=20,
+            max_simulations=1,
+            max_iterations=6,
+            patience=3,
+            min_improvement=0.01,
+        )
+        phase_a_summary = {
+            "status": phase_a.status,
+            "stop_classification": phase_a.optimization_tracker.stop_classification,
+            "stop_reason": phase_a.stop_reason,
+            "checkpoint_version": phase_a.checkpoint_version,
+            "iterations": phase_a.optimization_tracker.iterations_completed,
+            "simulations_attempted": phase_a.optimization_tracker.simulation_attempts,
+            "best_candidate_id": phase_a.optimization_tracker.best_candidate_id,
+            "best_objective_score": phase_a.optimization_tracker.best_score,
+        }
+        resumed_runtime = AntennaAgentRuntime(out_dir, solver_mode="mock")
+        final_state = resumed_runtime.resume(
+            additional_steps=20,
+            additional_simulations=5,
+            additional_iterations=5,
+        )
+    else:
+        final_state = runtime.run(
+            DEMO_REQUEST,
+            max_steps=30,
+            max_simulations=6,
+            max_iterations=6,
+            patience=3,
+            min_improvement=0.01,
+        )
+
+    trace_path = out_dir / TRACE_FILENAME
+    eval_path = out_dir / EVALUATION_FILENAME
+    ckpt_path = out_dir / CHECKPOINT_FILENAME
+    report_path = out_dir / "final_report.md"
+
+    trace_entries = [
+        json.loads(line)
+        for line in trace_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    eval_summary = json.loads(eval_path.read_text(encoding="utf-8"))
+
+    payload = {
+        "demo_mode": "MOCK_SIMULATION",
+        "disclaimer": (
+            "Synthetic closed-form physics used for reproducible offline agent demo; "
+            "NOT CST Studio Suite 2026 or openEMS full-wave verification."
+        ),
+        "request": DEMO_REQUEST,
+        "resume_demonstrated": with_resume,
+        "phase_a_checkpoint_pause": phase_a_summary,
+        "design_plan": final_state.design_plan,
+        "requirements": final_state.requirements,
+        "evaluation_summary": eval_summary,
+        "trace": trace_entries,
+    }
+
+    if parsed.json:
+        print(json.dumps(payload, indent=2))
+        return 0
+
+    req = final_state.requirements
+    lines = [
+        "================================================================================",
+        "Prompt2CST — Autonomous Antenna Agent Runtime Demo",
+        "WARNING: MOCK SIMULATION MODE (SYNTHETIC CLOSED-FORM PHYSICS — NOT REAL EM)",
+        "================================================================================",
+        f"Goal: {DEMO_REQUEST}",
+        (
+            f"Parsed Requirements: topology_candidates={req.get('candidate_topologies')}, "
+            f"f0={float(req.get('center_frequency_hz', 0.0)) / 1e9:.3f} GHz, "
+            f"S11<={req.get('target_s11_db')} dB, Z0={req.get('target_impedance_ohm')} ohm"
+        ),
+        "Design Plan:",
+    ]
+    for idx, step_title in enumerate(final_state.design_plan, 1):
+        lines.append(f"  {idx}. {step_title}")
+
+    if phase_a_summary is not None:
+        lines.extend(
+            [
+                "",
+                "--- Phase A (Bounded Initial Run -> Checkpoint Pause) ---",
+                (
+                    f"Paused at checkpoint v{phase_a_summary['checkpoint_version']}: "
+                    f"status={phase_a_summary['status']} ({phase_a_summary['stop_classification']}), "
+                    f"iter={phase_a_summary['iterations']}, "
+                    f"best={phase_a_summary['best_candidate_id']} (score={phase_a_summary['best_objective_score']})"
+                ),
+                "--- Phase B (Resumed From agent_checkpoint.json with +5 simulations) ---",
+            ]
+        )
+
+    lines.extend(["", "--- Execution Trace (Decision -> Tool -> Observation) ---"])
+    for entry in trace_entries:
+        score = entry.get("objective_score")
+        score_str = f" | score={score:.4f}" if isinstance(score, (int, float)) else ""
+        if entry.get("action_kind") == "stop":
+            header = (
+                f"[Stop @ {entry['step']:02d}] STOP ({entry.get('stop_classification')}) "
+                f"[stopped] cand={entry.get('candidate_id') or '-'}{score_str}"
+            )
+        else:
+            header = (
+                f"[Step {entry['step']:02d}] {entry.get('tool_name')} [{entry.get('tool_status')}] "
+                f"cand={entry.get('candidate_id') or '-'}{score_str}"
+            )
+        lines.append(header)
+        lines.append(f"          Decision:    {entry.get('decision_reason')}")
+        lines.append(f"          Observation: {entry.get('observation_summary')}")
+
+    lines.extend(
+        [
+            "",
+            "--- Compact Evaluation Summary ---",
+            f"  Task ID:                 {eval_summary['task_id']}",
+            f"  Task Completed:          {eval_summary['task_completed']} (status={eval_summary['status']})",
+            f"  Constraints Satisfied:   {eval_summary['constraints_satisfied']}",
+            f"  Constraints Unsatisfied: {eval_summary['constraints_unsatisfied']}",
+            f"  Tool Calls:              {eval_summary['tool_calls']}",
+            f"  Simulations:             {eval_summary['successful_simulations']}/{eval_summary['simulation_attempts']} succeeded",
+            f"  Iterations:              {eval_summary['iterations']}",
+            f"  Best Candidate / Score:  {eval_summary['best_candidate_id']} / {eval_summary['best_objective_score']}",
+            f"  Stopping Classification: {eval_summary['stop_classification']}",
+            f"  Stopping Reason:         {eval_summary['stop_reason']}",
+            f"  Evidence Kind:           {eval_summary['evidence_kind']} (synthetic physics, NOT real EM)",
+            f"  Verification Status:     {eval_summary['verification_status']} (independently_verified={eval_summary['independently_verified']})",
+            "",
+            "--- Saved Artifacts ---",
+            f"  Trace (JSONL):      {trace_path}",
+            f"  Evaluation Summary: {eval_path}",
+            f"  Checkpoint JSON:    {ckpt_path}",
+            f"  Engineering Report: {report_path}",
+        ]
+    )
+    print("\n".join(lines))
+    return 0
 
 
 if __name__ == "__main__":
