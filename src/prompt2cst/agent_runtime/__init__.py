@@ -2,7 +2,7 @@
 
 from .objective import INFEASIBLE_SCORE, ObjectiveEvaluation, evaluate_candidate_objective
 from .policy import DecisionPolicy, DeterministicEngineeringPolicy
-from .runtime import AntennaAgentRuntime
+from .runtime import AntennaAgentRuntime, WorkspaceProtectedError, ensure_workspace_writable
 from .state import (
     CHECKPOINT_FILENAME,
     EVALUATION_FILENAME,
@@ -11,6 +11,7 @@ from .state import (
     AgentBudget,
     AntennaTaskState,
     CapabilityStatus,
+    DecisionRecord,
     DesignCandidateRecord,
     EvaluationSummary,
     EvidenceKind,
@@ -28,10 +29,14 @@ from .state import (
 )
 from .tools import (
     AgentTool,
+    CandidateOverwriteError,
+    OptimizerRunFailedError,
     ToolContext,
     ToolRegistry,
     ToolResult,
     build_default_registry,
+    candidate_has_solver_evidence,
+    find_solver_evidence_candidates,
     probe_capabilities,
 )
 from .verifier import verify_candidate
@@ -45,8 +50,10 @@ __all__ = [
     "AgentTool",
     "AntennaAgentRuntime",
     "AntennaTaskState",
+    "CandidateOverwriteError",
     "CapabilityStatus",
     "DecisionPolicy",
+    "DecisionRecord",
     "DesignCandidateRecord",
     "DeterministicEngineeringPolicy",
     "EvaluationSummary",
@@ -56,6 +63,7 @@ __all__ = [
     "ObjectiveEvaluation",
     "OptimizationConfig",
     "OptimizationIterationRecord",
+    "OptimizerRunFailedError",
     "OptimizationTracker",
     "StopClassification",
     "ToolContext",
@@ -65,8 +73,12 @@ __all__ = [
     "VerificationCheck",
     "VerificationReport",
     "VerificationStatus",
+    "WorkspaceProtectedError",
     "build_default_registry",
+    "candidate_has_solver_evidence",
+    "ensure_workspace_writable",
     "evaluate_candidate_objective",
+    "find_solver_evidence_candidates",
     "load_task_checkpoint",
     "probe_capabilities",
     "save_task_checkpoint",

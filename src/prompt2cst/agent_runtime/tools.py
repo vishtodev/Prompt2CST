@@ -100,6 +100,32 @@ class ToolBlockedError(RuntimeError):
     """Raised cleanly when a tool cannot run due to missing solver or prerequisite."""
 
 
+class OptimizerRunFailedError(RuntimeError):
+    """Raised when OptimizationPipeline returns a non-completed result."""
+
+
+class CandidateOverwriteError(RuntimeError):
+    """Raised instead of overwriting a candidate directory that holds solver evidence."""
+
+
+# Files/directories written only by a real solver execution inside a candidate directory.
+SOLVER_EVIDENCE_MARKERS: tuple[str, ...] = ("results.json", "solver.log", "simulation")
+
+
+def candidate_has_solver_evidence(candidate_dir: str | Path) -> bool:
+    """Return True when ``candidate_dir`` contains artifacts from a real solver run."""
+    root = Path(candidate_dir)
+    return any((root / marker).exists() for marker in SOLVER_EVIDENCE_MARKERS)
+
+
+def find_solver_evidence_candidates(workspace_dir: str | Path) -> list[Path]:
+    """List candidate directories under ``workspace_dir/candidates`` holding solver evidence."""
+    cand_root = Path(workspace_dir) / "candidates"
+    if not cand_root.is_dir():
+        return []
+    return sorted(p for p in cand_root.iterdir() if p.is_dir() and candidate_has_solver_evidence(p))
+
+
 # ------------------------------------------------------------------
 # Input / Output Schemas
 # ------------------------------------------------------------------
@@ -622,6 +648,11 @@ def _build_candidate_geometry(
             kwargs["pifa_length_scale"] = length_scale
             kwargs["pifa_feed_fraction"] = feed_frac
         project = build_project(topo, center_hz, **kwargs)
+        if candidate_has_solver_evidence(candidate_dir):
+            raise CandidateOverwriteError(
+                f"Refusing to overwrite candidate directory with existing solver evidence: {candidate_dir}. "
+                "Use a fresh workspace for new experiments."
+            )
         written = write_project(project, candidate_dir)
         if topo == "pifa":
             dims = pifa_dimensions(project)
@@ -1215,6 +1246,13 @@ def _handle_run_optimizer(
         res = pipeline.run(initial_params=inp.initial_parameters)
     finally:
         pipeline.cache.close()
+
+    if res.get("status") != "completed" or "best_parameters" not in res or "final" not in res:
+        raise OptimizerRunFailedError(
+            "Optimizer did not complete "
+            f"(status={res.get('status', 'unknown')}, stage={res.get('stage', 'unknown')}): "
+            f"{res.get('errors', [])}"
+        )
 
     ev_kind = (
         EvidenceKind.OPENEMS_FDTD.value

@@ -455,6 +455,244 @@ class AntennaAgentRuntimeTests(unittest.TestCase):
                 )
                 self.assertEqual(blocked.status, "blocked")
 
+    def test_13_decision_record_persisted_in_trace_checkpoint_and_report(self) -> None:
+        runner = _ScriptedRunner()
+        with TemporaryDirectory() as tmpdir:
+            runtime = AntennaAgentRuntime(tmpdir, custom_runner=runner)
+            state = runtime.run(
+                "Design an 868 MHz PIFA antenna with S11 <= -10 dB",
+                max_steps=30,
+                max_simulations=5,
+                max_iterations=5,
+            )
+            self.assertEqual(state.verification_status, VerificationStatus.VERIFIED_SIMULATION)
+            trace_rows = [
+                json.loads(line)
+                for line in (Path(tmpdir) / "agent_trace.jsonl").read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            self.assertTrue(all("decision_record" in r and r["decision_record"] is not None for r in trace_rows))
+            mod_rows = [r for r in trace_rows if r.get("tool_name") == "inspect_or_modify_geometry"]
+            self.assertGreaterEqual(len(mod_rows), 1)
+            for row in mod_rows:
+                dr = row["decision_record"]
+                self.assertTrue(dr["decision"])
+                self.assertTrue(dr["reason"])
+                self.assertTrue(dr["evidence"])
+                self.assertTrue(dr["expected_effect"])
+                self.assertTrue(dr["uncertainty"])
+                self.assertGreaterEqual(len(dr["evaluation_plan"]), 1)
+
+            loaded = load_task_checkpoint(tmpdir)
+            self.assertTrue(all(r.decision_record is not None for r in loaded.tool_history))
+            modified_cands = [
+                c for c in loaded.candidate_history if c.decision_record is not None and "modify" in str(c.notes) or (c.decision_record and c.decision_record.decision.startswith("adjust_"))
+            ]
+            self.assertGreaterEqual(len(modified_cands), 1)
+            report_md = (Path(tmpdir) / "final_report.md").read_text(encoding="utf-8")
+            self.assertIn("## Design Decision Records", report_md)
+
+    def test_14_evidence_guided_reversion_avoids_regressive_direction_and_handles_uncertainty(self) -> None:
+        policy = DeterministicEngineeringPolicy(resonance_tolerance_ghz=0.03)
+        req = {
+            "center_frequency_hz": 2_450_000_000.0,
+            "frequency_min_ghz": 2.42,
+            "frequency_max_ghz": 2.48,
+            "target_s11_db": -10.0,
+            "target_impedance_ohm": 50.0,
+        }
+        cand_best = DesignCandidateRecord(
+            candidate_id="cand_001",
+            iteration=1,
+            topology="patch",
+            parameters={
+                "patch_length_mm": 28.18,
+                "patch_width_mm": 37.23,
+                "substrate_height_mm": 1.6,
+                "inset_depth_mm": 10.67,
+                "feed_offset_mm": 10.67,
+            },
+            geometry_valid=True,
+            evidence_kind=EvidenceKind.OPENEMS_FDTD,
+            simulation_metrics={
+                "f_res_ghz": 2.448,
+                "s11_db": -8.2,
+                "z_real": 38.0,
+                "z_imag": 12.0,
+                "vswr": 2.27,
+            },
+            analysis={
+                "s11": {"f_res_ghz": 2.448, "s11_db": -8.2},
+                "impedance": {"z_real_ohm": 38.0, "z_imag_ohm": 12.0},
+            },
+            objective_score=1.35,
+        )
+        cand_worse = DesignCandidateRecord(
+            candidate_id="cand_002",
+            iteration=2,
+            topology="patch",
+            parameters={
+                "patch_length_mm": 28.18,
+                "patch_width_mm": 37.23,
+                "substrate_height_mm": 1.6,
+                "inset_depth_mm": 9.67,
+                "feed_offset_mm": 9.67,
+            },
+            geometry_valid=True,
+            evidence_kind=EvidenceKind.OPENEMS_FDTD,
+            simulation_metrics={
+                "f_res_ghz": 2.447,
+                "s11_db": -5.1,
+                "z_real": 20.0,
+                "z_imag": 14.0,
+                "vswr": 3.5,
+            },
+            analysis={
+                "s11": {"f_res_ghz": 2.447, "s11_db": -5.1},
+                "impedance": {"z_real_ohm": 20.0, "z_imag_ohm": 14.0},
+            },
+            objective_score=3.10,
+        )
+        state = AntennaTaskState(
+            original_request="Design 2.45 GHz patch",
+            solver_mode="openems",
+            requirements=req,
+            requirements_valid=True,
+            analytical_estimates={"selected_topology": "patch", "initial_parameters": {}},
+            selected_topology="patch",
+            current_candidate=cand_worse,
+            candidate_history=[cand_best, cand_worse],
+        )
+        state.optimization_tracker.best_score = 1.35
+        state.optimization_tracker.best_candidate_id = "cand_001"
+        state.optimization_tracker.iterations_completed = 2
+
+        action = policy.decide_next_action(state, ["inspect_or_modify_geometry"])
+        self.assertEqual(action.kind, "call_tool")
+        self.assertEqual(action.tool_name, "inspect_or_modify_geometry")
+        # Must prioritize matching (not patch_length_mm), revert from 9.67->10.67, and avoid regressive -1 direction!
+        self.assertNotIn("patch_length_mm", action.tool_inputs["parameter_updates"])
+        self.assertAlmostEqual(action.tool_inputs["parameter_updates"]["inset_depth_mm"], 11.67)
+        self.assertAlmostEqual(action.tool_inputs["parameter_updates"]["feed_offset_mm"], 11.67)
+        self.assertIsNotNone(action.decision_record)
+        assert action.decision_record is not None
+        self.assertEqual(action.decision_record.evidence["reversion"]["reverted_to_candidate_id"], "cand_001")
+        self.assertIn("pivoting away from previously regressive direction", action.decision_record.reason)
+
+        # Missing evidence must explicitly state uncertainty rather than fabricating a confident parameter update
+        missing_cand = DesignCandidateRecord(
+            candidate_id="cand_missing",
+            iteration=1,
+            topology="patch",
+            parameters={"patch_length_mm": 28.0, "inset_depth_mm": 9.0},
+            geometry_valid=True,
+            simulation_metrics={"s11_db": -6.0},
+            analysis={"s11": {"f_res_ghz": None}, "impedance": {"z_real_ohm": None}},
+        )
+        updates, dr_missing = policy._propose_rf_adjustment(
+            state=state,
+            cand=missing_cand,
+            current_cand=missing_cand,
+            reverted_from_worse=False,
+            revert_evidence={},
+            target_ghz=2.45,
+            tol_ghz=0.03,
+            z0=50.0,
+        )
+        self.assertEqual(updates, {})
+        self.assertEqual(dr_missing.decision, "no_adjustment:insufficient_evidence")
+        self.assertIn("missing", dr_missing.uncertainty.lower() + " " + dr_missing.reason.lower())
+
+
+class TestOptimizerFailureAndWorkspaceProtection(unittest.TestCase):
+    """Failed optimizer runs surface explicit errors; solver evidence is never overwritten."""
+
+    @staticmethod
+    def _seed_solver_evidence(workspace: Path, cand_id: str = "cand_005") -> Path:
+        cand_dir = workspace / "candidates" / cand_id
+        cand_dir.mkdir(parents=True)
+        (cand_dir / "openems_plan.json").write_text('{"frozen": true}\n', encoding="utf-8")
+        (cand_dir / "results.json").write_text('{"s11_db": -12.97}\n', encoding="utf-8")
+        return cand_dir
+
+    def test_run_optimizer_geometry_failure_returns_explicit_error(self) -> None:
+        with TemporaryDirectory() as tmpdir:
+            runtime = AntennaAgentRuntime(tmpdir, solver_mode="mock")
+            state = runtime.create_task("Design a 2.45 GHz patch antenna", max_simulations=4)
+            with self.assertLogs("prompt2cst.agent_runtime.tools", level="ERROR"):
+                res = runtime.registry.invoke(
+                    "run_optimizer",
+                    {
+                        "topology": "patch",
+                        "initial_parameters": {"patch_length_mm": -5.0, "patch_width_mm": 36.0},
+                        "frequency_min_ghz": 2.35,
+                        "frequency_max_ghz": 2.55,
+                        "target_s11_db": -10.0,
+                        "target_impedance_ohm": 50.0,
+                        "max_iterations": 2,
+                    },
+                    runtime._context(state),
+                )
+            self.assertEqual(res.status, "error")
+            self.assertIn("OptimizerRunFailedError", res.error or "")
+            self.assertIn("geometry_validation", res.error or "")
+            self.assertNotIn("KeyError", res.error or "")
+            self.assertEqual(res.output, {})
+
+    def test_candidate_with_solver_evidence_is_not_overwritten(self) -> None:
+        from prompt2cst.agent_runtime import CandidateOverwriteError
+        from prompt2cst.agent_runtime.tools import _build_candidate_geometry
+
+        with TemporaryDirectory() as tmpdir:
+            cand_dir = self._seed_solver_evidence(Path(tmpdir))
+            before = {p.name: p.read_bytes() for p in cand_dir.iterdir()}
+            with self.assertRaises(CandidateOverwriteError):
+                _build_candidate_geometry(
+                    "patch", 2.45e9, 2.35, 2.55, 50.0,
+                    {"patch_length_mm": 28.0, "patch_width_mm": 37.0}, cand_dir,
+                )
+            after = {p.name: p.read_bytes() for p in cand_dir.iterdir()}
+            self.assertEqual(before, after)
+
+    def test_create_task_refuses_workspace_with_solver_evidence(self) -> None:
+        from prompt2cst.agent_runtime import WorkspaceProtectedError
+        from prompt2cst.agent_runtime.state import CHECKPOINT_FILENAME, TRACE_FILENAME
+
+        with TemporaryDirectory() as tmpdir:
+            ws = Path(tmpdir)
+            self._seed_solver_evidence(ws)
+            (ws / TRACE_FILENAME).write_text('{"step": 1}\n', encoding="utf-8")
+            (ws / CHECKPOINT_FILENAME).write_text('{"status": "completed"}\n', encoding="utf-8")
+            runtime = AntennaAgentRuntime(ws, solver_mode="mock")
+            with self.assertRaises(WorkspaceProtectedError) as ctx:
+                runtime.create_task("Design a 2.45 GHz patch antenna")
+            self.assertIn("cand_005", str(ctx.exception))
+            self.assertEqual((ws / TRACE_FILENAME).read_text(encoding="utf-8"), '{"step": 1}\n')
+            self.assertEqual(
+                (ws / CHECKPOINT_FILENAME).read_text(encoding="utf-8"), '{"status": "completed"}\n'
+            )
+
+    def test_create_task_allows_workspace_without_solver_evidence(self) -> None:
+        with TemporaryDirectory() as tmpdir:
+            ws = Path(tmpdir)
+            mock_dir = ws / "candidates" / "cand_001"
+            mock_dir.mkdir(parents=True)
+            (mock_dir / "openems_plan.json").write_text("{}\n", encoding="utf-8")
+            state = AntennaAgentRuntime(ws, solver_mode="mock").create_task("2.45 GHz patch")
+            self.assertEqual(state.status, "created")
+
+    def test_demo_cli_refuses_protected_workspace_without_deleting(self) -> None:
+        from prompt2cst.cli import main
+
+        with TemporaryDirectory() as tmpdir:
+            ws = Path(tmpdir)
+            self._seed_solver_evidence(ws)
+            report = ws / "final_report.md"
+            report.write_text("baseline report\n", encoding="utf-8")
+            with patch("sys.stderr"):
+                code = main(["demo", "--output-dir", str(ws)])
+            self.assertEqual(code, 1)
+            self.assertEqual(report.read_text(encoding="utf-8"), "baseline report\n")
 
 
 if __name__ == "__main__":

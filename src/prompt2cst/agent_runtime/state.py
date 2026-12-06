@@ -122,10 +122,22 @@ class OptimizationTracker(StrictRuntimeModel):
     history: list[OptimizationIterationRecord] = Field(default_factory=list)
 
 
+class DecisionRecord(StrictRuntimeModel):
+    """Concise evidence-grounded rationale for an agent action or design change."""
+
+    decision: str
+    reason: str
+    evidence: dict[str, Any] = Field(default_factory=dict)
+    expected_effect: str = ""
+    uncertainty: str = ""
+    evaluation_plan: list[str] = Field(default_factory=list)
+
+
 class ToolExecutionRecord(StrictRuntimeModel):
     step: int
     tool_name: str
     reason: str = ""
+    decision_record: DecisionRecord | None = None
     inputs: dict[str, Any] = Field(default_factory=dict)
     status: Literal["success", "error", "blocked", "skipped"]
     output: dict[str, Any] = Field(default_factory=dict)
@@ -151,6 +163,7 @@ class DesignCandidateRecord(StrictRuntimeModel):
     objective_score: float | None = None
     objective_evaluation: dict[str, Any] = Field(default_factory=dict)
     surrogate_prediction: dict[str, Any] = Field(default_factory=dict)
+    decision_record: DecisionRecord | None = None
     notes: list[str] = Field(default_factory=list)
 
 
@@ -180,6 +193,7 @@ class AgentAction(StrictRuntimeModel):
     tool_name: str | None = None
     tool_inputs: dict[str, Any] = Field(default_factory=dict)
     reason: str = ""
+    decision_record: DecisionRecord | None = None
     stop_status: Literal["completed", "stopped_budget", "stopped_blocked", "failed"] | None = None
     stop_classification: StopClassification | None = None
     strategy_update: str | None = None
@@ -261,6 +275,7 @@ class ExecutionTraceEntry(StrictRuntimeModel):
     timestamp: str = Field(default_factory=lambda: datetime.now(UTC).isoformat())
     action_kind: Literal["call_tool", "stop"]
     decision_reason: str = ""
+    decision_record: DecisionRecord | None = None
     tool_name: str | None = None
     tool_status: Literal["success", "error", "blocked", "skipped", "stopped"] | None = None
     duration_seconds: float = 0.0

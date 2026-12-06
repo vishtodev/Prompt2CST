@@ -22,6 +22,8 @@ from .agent_runtime import (
     EVALUATION_FILENAME,
     TRACE_FILENAME,
     AntennaAgentRuntime,
+    WorkspaceProtectedError,
+    ensure_workspace_writable,
     load_task_checkpoint,
 )
 from .antenna_knowledge import load_antenna_knowledge_base
@@ -801,6 +803,11 @@ def _run_agent_cli(parsed: argparse.Namespace) -> int:
         except (FileNotFoundError, ValueError) as exc:
             print(f"Failed to load spec: {exc}", file=sys.stderr)
             return 1
+        try:
+            ensure_workspace_writable(out_dir)
+        except WorkspaceProtectedError as exc:
+            print(f"Cannot start agent task: {exc}", file=sys.stderr)
+            return 1
         runtime = AntennaAgentRuntime(
             out_dir,
             solver_mode=solver_mode,
@@ -879,6 +886,13 @@ def _run_demo_cli(parsed: argparse.Namespace) -> int:
     out_dir = Path(parsed.output_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
     with_resume = not bool(parsed.no_resume)
+
+    # Never clear a workspace that holds real solver evidence (e.g. a frozen baseline).
+    try:
+        ensure_workspace_writable(out_dir)
+    except WorkspaceProtectedError as exc:
+        print(f"Cannot run demo: {exc}", file=sys.stderr)
+        return 1
 
     # Clear stale demo artifacts in the target folder so the demonstration is reproducible
     for fname in (CHECKPOINT_FILENAME, TRACE_FILENAME, EVALUATION_FILENAME, "final_report.md"):

@@ -17,6 +17,7 @@ from .state import (
     AgentAction,
     AgentBudget,
     AntennaTaskState,
+    DecisionRecord,
     DesignCandidateRecord,
     EvaluationSummary,
     EvidenceKind,
@@ -28,9 +29,35 @@ from .state import (
     load_task_checkpoint,
     save_task_checkpoint,
 )
-from .tools import ToolContext, ToolRegistry, ToolResult, build_default_registry, probe_capabilities
+from .tools import (
+    ToolContext,
+    ToolRegistry,
+    ToolResult,
+    build_default_registry,
+    find_solver_evidence_candidates,
+    probe_capabilities,
+)
 
 logger = logging.getLogger(__name__)
+
+
+class WorkspaceProtectedError(FileExistsError):
+    """Raised when a new task would overwrite a workspace holding real solver evidence."""
+
+
+def ensure_workspace_writable(workspace_dir: str | Path) -> None:
+    """Refuse new tasks in workspaces whose candidates contain real solver artifacts.
+
+    Validated baselines (e.g. frozen openEMS candidates) live in such workspaces; a
+    fresh task would truncate their trace/checkpoint and reuse candidate IDs.
+    """
+    protected = find_solver_evidence_candidates(workspace_dir)
+    if protected:
+        names = ", ".join(p.name for p in protected)
+        raise WorkspaceProtectedError(
+            f"Workspace {Path(workspace_dir).resolve()} contains solver evidence in candidates "
+            f"[{names}]; refusing to start a new task there. Use a fresh workspace directory."
+        )
 
 
 class AntennaAgentRuntime:
@@ -70,6 +97,7 @@ class AntennaAgentRuntime:
         optimization_config: OptimizationConfig | None = None,
     ) -> AntennaTaskState:
         """Create and checkpoint a new antenna design task."""
+        ensure_workspace_writable(self.workspace_dir)
         opt_cfg = optimization_config or OptimizationConfig(
             max_iterations=max_iterations,
             max_simulations=max_simulations,
@@ -187,6 +215,37 @@ class AntennaAgentRuntime:
             custom_runner=self.custom_runner,
         )
 
+    @staticmethod
+    def _ensure_decision_record(
+        action: AgentAction, state: AntennaTaskState
+    ) -> DecisionRecord:
+        if action.decision_record is not None:
+            return action.decision_record
+        cand = state.current_candidate
+        evidence: dict[str, Any] = {}
+        if cand is not None:
+            evidence["candidate_id"] = cand.candidate_id
+            if cand.simulation_metrics:
+                evidence["simulation_metrics"] = {
+                    k: cand.simulation_metrics[k]
+                    for k in ("f_res_ghz", "s11_db", "z_real", "z_imag", "vswr", "bandwidth_mhz")
+                    if k in cand.simulation_metrics
+                }
+            if cand.objective_score is not None:
+                evidence["objective_score"] = cand.objective_score
+        return DecisionRecord(
+            decision=(
+                f"stop:{action.stop_classification or action.stop_status or 'completed'}"
+                if action.kind == "stop"
+                else f"call:{action.tool_name or 'unknown'}"
+            ),
+            reason=action.reason,
+            evidence=evidence,
+            expected_effect="Advance task workflow according to policy output.",
+            uncertainty="Custom policy omitted structured decision metadata.",
+            evaluation_plan=["tool_status", "objective_score", "verification_status"],
+        )
+
     def step(self, state: AntennaTaskState) -> AntennaTaskState:
         """Execute one observation-driven step of the agent loop."""
         if state.is_terminal():
@@ -211,6 +270,9 @@ class AntennaAgentRuntime:
 
         # 2. Decide next action from current observations
         action = self.policy.decide_next_action(state, self.registry.list_tools())
+        decision_rec = self._ensure_decision_record(action, state)
+        if action.decision_record is None:
+            action = action.model_copy(update={"decision_record": decision_rec})
 
         if action.strategy_update:
             state.optimization_tracker.current_strategy = action.strategy_update
@@ -243,6 +305,7 @@ class AntennaAgentRuntime:
                     step=state.budget.steps_used,
                     action_kind="stop",
                     decision_reason=action.reason,
+                    decision_record=decision_rec,
                     tool_name=None,
                     tool_status="stopped",
                     candidate_id=state.current_candidate.candidate_id if state.current_candidate else None,
@@ -281,6 +344,7 @@ class AntennaAgentRuntime:
             step=step_num,
             tool_name=action.tool_name,
             reason=action.reason,
+            decision_record=decision_rec,
             inputs=action.tool_inputs,
             status=result.status,
             output=result.output,
@@ -299,6 +363,7 @@ class AntennaAgentRuntime:
                 step=step_num,
                 action_kind="call_tool",
                 decision_reason=action.reason,
+                decision_record=decision_rec,
                 tool_name=action.tool_name,
                 tool_status=result.status,
                 duration_seconds=result.duration_seconds,
@@ -425,6 +490,7 @@ class AntennaAgentRuntime:
                 project_sha256=out.get("project_sha256"),
                 design_ir_summary=dict(out.get("design_ir_summary", {})),
                 evidence_kind=EvidenceKind.ANALYTICAL_ESTIMATE,
+                decision_record=action.decision_record,
             )
             state.archive_current_candidate()
 
@@ -438,6 +504,7 @@ class AntennaAgentRuntime:
                 parameters=dict(out["parameters"]),
                 project_dir=out.get("project_dir"),
                 project_sha256=out.get("project_sha256"),
+                decision_record=action.decision_record,
                 notes=[action.reason] if action.reason else [],
             )
             state.archive_current_candidate()
@@ -518,6 +585,7 @@ class AntennaAgentRuntime:
                 geometry_valid=True,
                 evidence_kind=ev_kind,
                 simulation_metrics=dict(out["final_metrics"]),
+                decision_record=action.decision_record,
                 notes=["Generated by OptimizationPipeline"],
             )
             self._record_optimization_iteration(state, state.current_candidate)
@@ -690,6 +758,21 @@ class AntennaAgentRuntime:
             if ver.limitations:
                 lines.extend(["", "## Limitations", ""])
                 lines.extend(f"- {lim}" for lim in ver.limitations)
+
+        design_decisions = [
+            rec for rec in state.tool_history
+            if rec.decision_record is not None
+            and rec.tool_name in {"generate_geometry", "inspect_or_modify_geometry", "run_optimizer"}
+        ]
+        if design_decisions:
+            lines.extend(["", "## Design Decision Records", ""])
+            for rec in design_decisions:
+                dr = rec.decision_record
+                assert dr is not None
+                lines.append(
+                    f"- **Step {rec.step} (`{rec.tool_name}`):** {dr.decision} — {dr.reason} "
+                    f"(expected: {dr.expected_effect} | uncertainty: {dr.uncertainty})"
+                )
 
         markdown = "\n".join(lines) + "\n"
         report_path = self.workspace_dir / "final_report.md"
