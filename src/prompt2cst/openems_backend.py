@@ -984,6 +984,7 @@ def _compare_mesh_pair(
     fine: dict[str, object],
     *,
     tolerances: dict[str, float],
+    factor_key: str = "mesh_refinement_factor",
 ) -> dict[str, object]:
     signed_freq_mhz = round((float(fine["f_res_ghz"]) - float(coarse["f_res_ghz"])) * 1000.0, 4)
     freq_shift_mhz = round(abs(signed_freq_mhz), 4)
@@ -1030,8 +1031,8 @@ def _compare_mesh_pair(
     return {
         "from_label": coarse["label"],
         "to_label": fine["label"],
-        "from_factor": coarse["mesh_refinement_factor"],
-        "to_factor": fine["mesh_refinement_factor"],
+        "from_factor": coarse[factor_key],
+        "to_factor": fine[factor_key],
         "freq_shift_mhz": freq_shift_mhz,
         "signed_freq_shift_mhz": signed_freq_mhz,
         "best_s11_delta_db": best_s11_delta_db,
@@ -1461,52 +1462,14 @@ def verify_mesh_convergence(
     return report
 
 
-def verify_domain_convergence(
-    project_dir: str | Path,
-    *,
-    padding_factor: float = 1.25,
-    timeout_seconds: int = 1200,
-    s11_tolerance_db: float = 1.0,
-    impedance_tolerance_ohm: float = 10.0,
-) -> dict[str, object]:
-    """Move every absorbing boundary outward and compare real FDTD ports.
-
-    Mesh density and geometry remain fixed. The surrounding air padding grows
-    independently on each axis; a cached result is used only if its plan hash
-    matches the validated plan. This checks domain sensitivity, not mesh or
-    far-field convergence.
-    """
-    if not math.isfinite(padding_factor) or not 1.0 < padding_factor <= 2.0:
-        raise ValueError("padding_factor must be greater than 1 and at most 2")
-    if timeout_seconds <= 0:
-        raise ValueError("timeout_seconds must be positive")
-    root = Path(project_dir).resolve()
-    plan_path = root / "openems_plan.json"
-    if not plan_path.is_file():
-        raise FileNotFoundError("generated openEMS plan is required")
-    project = OpenEMSProject.model_validate_json(plan_path.read_text(encoding="utf-8"))
-    baseline_path = root / "results.json"
-    baseline = None
-    real_runs = 0
-    if baseline_path.is_file():
-        try:
-            cached = json.loads(baseline_path.read_text(encoding="utf-8"))
-            validate_result(cached, project)
-        except (RuntimeError, ValueError, TypeError):
-            pass
-        else:
-            baseline = cached
-    if baseline is None:
-        baseline = execute_project(root, timeout_seconds=timeout_seconds)["result"]
-        real_runs += 1
-
-    # The renderer caps the smoothing step at box_size/20. Preserve that
-    # effective cap when the air box grows; otherwise this would test a
-    # coarser mesh and a larger domain at the same time.
-    effective_mesh_max_mm = min(
+def _effective_mesh_max_mm(project: OpenEMSProject) -> float:
+    return min(
         project.mesh_max_mm,
-        *(size / 20 for size in project.simulation_box_mm),
+        *(size / 20.0 for size in project.simulation_box_mm),
     )
+
+
+def _domain_air_padding_mm(project: OpenEMSProject) -> list[float]:
     geometry_points = [
         point
         for primitive in project.primitives
@@ -1518,7 +1481,7 @@ def verify_domain_convergence(
         for point in (primitive.points or [])
     )
     geometry_points.extend((project.port.start, project.port.stop))
-    new_box = []
+    paddings: list[float] = []
     for axis, box_size in enumerate(project.simulation_box_mm):
         occupied = max(abs(point[axis]) for point in geometry_points)
         occupied = max([occupied, *(
@@ -1526,19 +1489,438 @@ def verify_domain_convergence(
             for primitive in project.primitives if primitive.kind == "cylinder"
             for point in (primitive.start, primitive.stop)
         )])
-        padding = box_size / 2 - occupied
+        padding = box_size / 2.0 - occupied
         if padding <= 0:
             raise ValueError("geometry must remain inside the simulation box")
-        new_box.append(2 * (occupied + padding_factor * padding))
-    enlarged = OpenEMSProject.model_validate({
+        paddings.append(float(padding))
+    return paddings
+
+
+def _project_with_domain_factor(
+    project: OpenEMSProject, padding_factor: float
+) -> tuple[OpenEMSProject, list[float], float]:
+    effective_mesh_max_mm = _effective_mesh_max_mm(project)
+    base_paddings = _domain_air_padding_mm(project)
+    if math.isclose(padding_factor, 1.0, rel_tol=0.0, abs_tol=1e-12):
+        new_box = list(project.simulation_box_mm)
+        new_paddings = base_paddings
+    else:
+        new_box = []
+        new_paddings = []
+        for axis, (box_size, base_pad) in enumerate(
+            zip(project.simulation_box_mm, base_paddings)
+        ):
+            occupied = box_size / 2.0 - base_pad
+            expanded_pad = padding_factor * base_pad
+            new_paddings.append(expanded_pad)
+            new_box.append(2.0 * (occupied + expanded_pad))
+
+    updated = OpenEMSProject.model_validate({
         **project.model_dump(mode="python"),
         "simulation_box_mm": tuple(new_box),
         "mesh_max_mm": effective_mesh_max_mm,
     })
+    invariant_fields = (
+        "family", "frequency_min_hz", "frequency_max_hz", "unit_m",
+        "boundary", "mesh_refinement_factor", "materials",
+        "primitives", "port", "nf2ff", "solver_recipe_version",
+    )
+    for field in invariant_fields:
+        if getattr(updated, field) != getattr(project, field):
+            raise RuntimeError(f"domain variant modified invariant field: {field}")
+    return updated, new_paddings, effective_mesh_max_mm
+
+
+def _domain_labels(factors: list[float]) -> list[str]:
+    labels: list[str] = []
+    for idx, factor in enumerate(factors):
+        if idx == 0 and math.isclose(factor, 1.0, rel_tol=0.0, abs_tol=1e-9):
+            labels.append("baseline")
+        else:
+            labels.append(f"expanded_{factor:.2f}")
+    return labels
+
+
+def _render_domain_convergence_markdown(report: dict[str, object]) -> str:
+    lines = [
+        "# Prompt2CST openEMS Air-Domain / PML Convergence Report",
+        "",
+        f"- **Status:** `{report['status']}`",
+        f"- **Source Provenance:** `{report['source']}`",
+        f"- **Target Frequency:** `{float(report['center_frequency_hz']) / 1e9:.4f} GHz`",
+        f"- **Geometry & Mesh Step Invariant:** `{report.get('geometry_invariant', True)}` (step=`{report.get('invariant_mesh_step_mm')}` mm, factor=`{report.get('mesh_refinement_factor')}`)",
+        f"- **Cell Count Changed on Domain Expansion:** `{report.get('cell_count_changed_due_to_domain_expansion')}`",
+        f"- **Assessment Basis:** `{report.get('assessment_basis', 'pairwise')}`",
+    ]
+    tolerances = report.get("tolerances")
+    if isinstance(tolerances, dict):
+        lines.append(
+            "- **Tolerances:** "
+            f"`|df_res| <= {tolerances.get('freq_tolerance_mhz')} MHz`, "
+            f"`|dS11@res| <= {tolerances.get('s11_res_tolerance_db')} dB`, "
+            f"`|dS11@target| <= {tolerances.get('s11_tolerance_db')} dB`, "
+            f"`|dZ@target| <= {tolerances.get('impedance_tolerance_ohm')} ohm`, "
+            f"`|dVSWR| <= {tolerances.get('vswr_tolerance')}`, "
+            f"`|dBW| <= {tolerances.get('bandwidth_tolerance_mhz')} MHz`"
+        )
+    domains = report.get("domains") or []
+    if isinstance(domains, list) and domains:
+        lines.extend([
+            "",
+            "## Air-Domain Configurations and Solver Results",
+            "",
+            "| Domain | Factor | Box (mm) | Air Padding (mm) | Step (mm) | Grid | Cells (dCells) | Timesteps | Decay (dB) | Solver Time (s) | f_res (GHz) | S11@res (dB) | S11@target (dB) | BW (MHz) | Zin@target (ohm) | VSWR | Status |",
+            "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+        ])
+        for d in domains:
+            box_str = "x".join(f"{float(v):.1f}" for v in d.get("simulation_box_mm", ())) or "-"
+            pad_str = "x".join(f"{float(v):.1f}" for v in d.get("air_padding_mm", ())) or "-"
+            if d.get("status") != "COMPLETED":
+                lines.append(
+                    f"| {d.get('label')} | {d.get('padding_factor')} | {box_str} | {pad_str} | {d.get('mesh_step_mm')} | "
+                    f"- | - | - | - | - | - | - | - | - | - | - | `{d.get('status')}` |"
+                )
+                continue
+            grid = "x".join(str(v) for v in d["grid_dimensions"]) if d.get("grid_dimensions") else "-"
+            cells = d.get("cell_count")
+            delta_c = d.get("cell_count_delta")
+            if cells is not None and delta_c is not None:
+                cells_str = f"{cells} ({delta_c:+d})"
+            else:
+                cells_str = str(cells) if cells is not None else "-"
+            ts = d.get("timesteps_executed") if d.get("timesteps_executed") is not None else "-"
+            decay = f"{d['energy_decay_db']:.2f}" if d.get("energy_decay_db") is not None else "-"
+            rt = (
+                f"{d['solver_runtime_s']:.2f}"
+                if d.get("solver_runtime_s") is not None
+                else (f"{d['wall_time_s']:.2f}" if d.get("wall_time_s") is not None else "-")
+            )
+            zin = f"{float(d['z_real']):.2f}{float(d['z_imag']):+.2f}j"
+            lines.append(
+                f"| {d['label']} | {d['padding_factor']} | {box_str} | {pad_str} | {float(d['mesh_step_mm']):.4f} | "
+                f"{grid} | {cells_str} | {ts} | {decay} | {rt} | "
+                f"{float(d['f_res_ghz']):.5f} | {float(d['best_s11_db']):.4f} | "
+                f"{float(d['s11_at_target_db']):.4f} | {float(d['bandwidth_mhz']):.2f} | "
+                f"{zin} | {float(d['vswr']):.4f} | `{d['status']}` |"
+            )
+    comparisons = report.get("comparisons") or []
+    if isinstance(comparisons, list) and comparisons:
+        lines.extend([
+            "",
+            "## Air-Domain Expansion Differences",
+            "",
+            "| Transition | df_res (MHz) | dS11@res (dB) | dS11@target (dB) | dBW (MHz) | |dZ| (ohm) | dVSWR | Within Tolerances | Failed Checks |",
+            "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+        ])
+        for c in comparisons:
+            bw = f"{c['bandwidth_delta_mhz']:.2f}" if c.get("bandwidth_delta_mhz") is not None else "n/a"
+            failed = ", ".join(c.get("failed_checks") or []) or "none"
+            lines.append(
+                f"| {c['from_label']} -> {c['to_label']} | {c['freq_shift_mhz']:.3f} ({c['signed_freq_shift_mhz']:+.3f}) | "
+                f"{c['best_s11_delta_db']:.3f} | {c['s11_delta_db']:.3f} | {bw} | "
+                f"{c['impedance_delta_ohm']:.3f} | {c['vswr_delta']:.3f} | "
+                f"`{c['within_all_tolerances']}` | {failed} |"
+            )
+    failed_checks = report.get("failed_checks") or []
+    lines.extend([
+        "",
+        "## Conclusion",
+        "",
+        f"- **Summary:** {report.get('summary', report['status'])}",
+    ])
+    if failed_checks:
+        lines.append(f"- **Failed Checks:** `{', '.join(str(x) for x in failed_checks)}`")
+    if isinstance(domains, list) and domains:
+        lines.append("")
+        lines.append("### Raw Solver Output Paths")
+        for d in domains:
+            art = d.get("artifacts") or {}
+            lines.append(f"- `{d.get('label')}`: `{art.get('project_dir')}`")
+    return "\n".join(lines) + "\n"
+
+
+def _write_domain_reports(root: Path, report: dict[str, object]) -> None:
+    json_path = root / "domain_convergence.json"
+    md_path = root / "domain_convergence_report.md"
+    report.setdefault("report_json", str(json_path))
+    report.setdefault("report_markdown", str(md_path))
+    json_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    md_path.write_text(_render_domain_convergence_markdown(report), encoding="utf-8")
+
+
+def verify_domain_convergence(
+    project_dir: str | Path,
+    *,
+    padding_factor: float = 1.25,
+    factors: tuple[float, ...] | list[float] | None = None,
+    output_dir: str | Path | None = None,
+    target_frequency_hz: float | None = None,
+    target_s11_db: float = -10.0,
+    timeout_seconds: int = 1200,
+    s11_tolerance_db: float = 1.0,
+    s11_res_tolerance_db: float = 1.5,
+    freq_tolerance_mhz: float = 10.0,
+    impedance_tolerance_ohm: float = 10.0,
+    vswr_tolerance: float = 0.25,
+    bandwidth_tolerance_mhz: float = 10.0,
+    reuse_existing: bool = True,
+) -> dict[str, object]:
+    """Move absorbing PML boundaries outward and compare real FDTD port metrics.
+
+    Mesh step size, geometry, materials, ports, and frequency sweep remain
+    fixed while the surrounding air padding grows by each domain factor.
+    """
+    if timeout_seconds <= 0:
+        raise ValueError("timeout_seconds must be positive")
+    root = Path(project_dir).resolve()
+    plan_path = root / "openems_plan.json"
+    if not plan_path.is_file():
+        raise FileNotFoundError("generated openEMS plan is required")
+    project = OpenEMSProject.model_validate_json(plan_path.read_text(encoding="utf-8"))
+    center_hz = (
+        float(target_frequency_hz)
+        if target_frequency_hz is not None
+        else (project.frequency_min_hz + project.frequency_max_hz) / 2.0
+    )
+    tolerances = {
+        "freq_tolerance_mhz": float(freq_tolerance_mhz),
+        "s11_tolerance_db": float(s11_tolerance_db),
+        "s11_res_tolerance_db": float(s11_res_tolerance_db),
+        "impedance_tolerance_ohm": float(impedance_tolerance_ohm),
+        "vswr_tolerance": float(vswr_tolerance),
+        "bandwidth_tolerance_mhz": float(bandwidth_tolerance_mhz),
+    }
+
+    if factors is not None:
+        factor_list = [float(f) for f in factors]
+        if len(factor_list) < 2:
+            raise ValueError("factors must contain at least two distinct domain padding factors")
+        if any(not math.isfinite(f) or not 1.0 <= f <= 2.0 for f in factor_list):
+            raise ValueError("all domain padding factors must be finite and between 1.0 and 2.0")
+        if any(b <= a for a, b in zip(factor_list, factor_list[1:])):
+            raise ValueError("factors must be strictly increasing from baseline to largest domain")
+
+        study_root = Path(output_dir).resolve() if output_dir is not None else root / "domain_study"
+        study_root.mkdir(parents=True, exist_ok=True)
+        labels = _domain_labels(factor_list)
+        domains: list[dict[str, object]] = []
+        real_runs = 0
+        had_timeout = False
+        had_failure = False
+
+        for idx, (label, factor) in enumerate(zip(labels, factor_list), start=1):
+            variant, air_paddings, eff_mesh_max = _project_with_domain_factor(project, factor)
+            domain_dir = study_root / f"{idx:02d}_{label}_factor_{factor:.2f}"
+            write_project(variant, domain_dir)
+            result_path = domain_dir / "results.json"
+            cached_result = None
+            if reuse_existing and result_path.is_file():
+                try:
+                    candidate = json.loads(result_path.read_text(encoding="utf-8"))
+                    validate_result(candidate, variant)
+                except (RuntimeError, ValueError, TypeError, json.JSONDecodeError):
+                    pass
+                else:
+                    cached_result = candidate
+
+            def _attach_domain_fields(entry: dict[str, object]) -> dict[str, object]:
+                entry["padding_factor"] = round(factor, 4)
+                entry["simulation_box_mm"] = [round(float(v), 4) for v in variant.simulation_box_mm]
+                entry["air_padding_mm"] = [round(float(p), 4) for p in air_paddings]
+                entry["effective_mesh_max_mm"] = round(float(eff_mesh_max), 6)
+                return entry
+
+            if cached_result is not None:
+                entry = _summarize_mesh_run(
+                    label, variant, domain_dir, cached_result,
+                    target_frequency_hz=center_hz, target_s11_db=target_s11_db,
+                    reused_existing=True,
+                )
+                domains.append(_attach_domain_fields(entry))
+                continue
+
+            try:
+                exec_out = execute_project(domain_dir, timeout_seconds=timeout_seconds)
+            except subprocess.TimeoutExpired:
+                real_runs += 1
+                had_timeout = True
+                domains.append(_attach_domain_fields({
+                    "label": label,
+                    "status": "FAILED",
+                    "timed_out": True,
+                    "mesh_refinement_factor": round(float(variant.mesh_refinement_factor), 4),
+                    "mesh_step_mm": round(_mesh_step_mm(variant), 6),
+                    "project_sha256": variant.canonical_sha256,
+                    "error": f"openEMS timed out after {timeout_seconds}s",
+                    "artifacts": {
+                        "project_dir": str(domain_dir),
+                        "plan": str(domain_dir / "openems_plan.json"),
+                        "script": str(domain_dir / "run_openems.py"),
+                        "results": None,
+                        "solver_log": str(domain_dir / "solver.log") if (domain_dir / "solver.log").is_file() else None,
+                    },
+                }))
+            except (RuntimeError, ValueError, OSError) as exc:
+                real_runs += 1
+                had_failure = True
+                domains.append(_attach_domain_fields({
+                    "label": label,
+                    "status": "FAILED",
+                    "timed_out": False,
+                    "mesh_refinement_factor": round(float(variant.mesh_refinement_factor), 4),
+                    "mesh_step_mm": round(_mesh_step_mm(variant), 6),
+                    "project_sha256": variant.canonical_sha256,
+                    "error": f"{type(exc).__name__}: {exc}",
+                    "artifacts": {
+                        "project_dir": str(domain_dir),
+                        "plan": str(domain_dir / "openems_plan.json"),
+                        "script": str(domain_dir / "run_openems.py"),
+                        "results": str(result_path) if result_path.is_file() else None,
+                        "solver_log": str(domain_dir / "solver.log") if (domain_dir / "solver.log").is_file() else None,
+                    },
+                }))
+            else:
+                real_runs += 1
+                entry = _summarize_mesh_run(
+                    label, variant, domain_dir, exec_out["result"],
+                    target_frequency_hz=center_hz, target_s11_db=target_s11_db,
+                    solver_metrics=exec_out.get("solver_metrics"),
+                    wall_time_s=exec_out.get("wall_time_s"),
+                    reused_existing=False,
+                )
+                domains.append(_attach_domain_fields(entry))
+
+        # Record cell-count expansion explicitly relative to the first domain run
+        base_cells = domains[0].get("cell_count") if domains else None
+        for d in domains:
+            cells = d.get("cell_count")
+            if isinstance(base_cells, int) and base_cells > 0 and isinstance(cells, int):
+                d["cell_count_delta"] = cells - base_cells
+                d["cell_growth_ratio"] = round(cells / base_cells, 4)
+            else:
+                d["cell_count_delta"] = None
+                d["cell_growth_ratio"] = None
+
+        completed = [d for d in domains if d.get("status") == "COMPLETED"]
+        cell_counts = [d.get("cell_count") for d in completed if isinstance(d.get("cell_count"), int)]
+        cell_count_changed = len(set(cell_counts)) > 1 if len(cell_counts) >= 2 else False
+
+        comparisons: list[dict[str, object]] = []
+        for idx in range(len(domains) - 1):
+            if domains[idx].get("status") == "COMPLETED" and domains[idx + 1].get("status") == "COMPLETED":
+                comparisons.append(
+                    _compare_mesh_pair(
+                        domains[idx], domains[idx + 1],
+                        tolerances=tolerances, factor_key="padding_factor",
+                    )
+                )
+        if len(domains) >= 3 and domains[0].get("status") == "COMPLETED" and domains[-1].get("status") == "COMPLETED":
+            span = _compare_mesh_pair(
+                domains[0], domains[-1],
+                tolerances=tolerances, factor_key="padding_factor",
+            )
+            span["span_comparison"] = True
+            comparisons.append(span)
+
+        adjacent = [c for c in comparisons if not c.get("span_comparison")]
+        span_comps = [c for c in comparisons if c.get("span_comparison")]
+        failed_checks: list[str] = []
+        failure_reason: str | None = None
+        if had_failure or had_timeout or len(completed) < len(domains):
+            status = "FAILED"
+            failure_reason = "solver_timeout" if had_timeout and not had_failure else "solver_execution"
+            failed_checks.append(failure_reason)
+            summary = (
+                "One or more air-domain simulations failed or timed out; "
+                "PML boundary independence is NOT verified."
+            )
+        else:
+            finest_pair = adjacent[-1]
+            failed_checks.extend(finest_pair["failed_checks"])
+            if span_comps:
+                for chk in span_comps[0]["failed_checks"]:
+                    tag = f"overall_span:{chk}"
+                    if tag not in failed_checks:
+                        failed_checks.append(tag)
+            for d in completed:
+                if d["solver_converged"] is False and "fdtd_energy_decay" not in failed_checks:
+                    failed_checks.append("fdtd_energy_decay")
+            if len({bool(d["best_s11_met"]) for d in completed}) > 1:
+                failed_checks.append("target_s11_pass_flip")
+            if not failed_checks:
+                status = "CONVERGED"
+                summary = (
+                    f"All domain expansions converged within tolerances: finest step "
+                    f"({finest_pair['from_label']} -> {finest_pair['to_label']}) had "
+                    f"|df_res|={finest_pair['freq_shift_mhz']} MHz, "
+                    f"|dS11@res|={finest_pair['best_s11_delta_db']} dB, "
+                    f"|dS11@target|={finest_pair['s11_delta_db']} dB, "
+                    f"|dZ|={finest_pair['impedance_delta_ohm']} ohm."
+                )
+            else:
+                status = "FAILED"
+                failure_reason = "tolerance_exceeded"
+                summary = (
+                    f"Air-domain sensitivity exceeded tolerances ({', '.join(failed_checks)}); "
+                    "PML distance convergence failed."
+                )
+
+        report: dict[str, object] = {
+            "source": "OPENEMS_FDTD",
+            "mode": "multi_domain_study",
+            "status": status,
+            "failure_reason": failure_reason,
+            "real_runs_this_call": real_runs,
+            "center_frequency_hz": center_hz,
+            "target_s11_db": float(target_s11_db),
+            "source_project_dir": str(root),
+            "study_dir": str(study_root),
+            "geometry_invariant": True,
+            "mesh_step_invariant": True,
+            "invariant_mesh_step_mm": round(_mesh_step_mm(project), 6),
+            "mesh_refinement_factor": round(float(project.mesh_refinement_factor), 4),
+            "cell_count_changed_due_to_domain_expansion": cell_count_changed,
+            "factors": factor_list,
+            "tolerances": tolerances,
+            "assessment_basis": (
+                f"finest adjacent step ({labels[-2]} -> {labels[-1]}) and overall span ({labels[0]} -> {labels[-1]})"
+                if len(labels) >= 3
+                else f"pairwise ({labels[0]} -> {labels[-1]})"
+            ),
+            "domains": domains,
+            "comparisons": comparisons,
+            "failed_checks": failed_checks,
+            "summary": summary,
+        }
+        _write_domain_reports(study_root, report)
+        return report
+
+    if not math.isfinite(padding_factor) or not 1.0 < padding_factor <= 2.0:
+        raise ValueError("padding_factor must be greater than 1 and at most 2")
+    baseline_path = root / "results.json"
+    baseline = None
+    baseline_exec: dict[str, object] | None = None
+    real_runs = 0
+    if baseline_path.is_file():
+        try:
+            cached = json.loads(baseline_path.read_text(encoding="utf-8"))
+            validate_result(cached, project)
+        except (RuntimeError, ValueError, TypeError):
+            pass
+        else:
+            baseline = cached
+    if baseline is None:
+        baseline_exec = execute_project(root, timeout_seconds=timeout_seconds)
+        baseline = baseline_exec["result"]
+        real_runs += 1
+
+    enlarged, new_paddings, effective_mesh_max_mm = _project_with_domain_factor(project, padding_factor)
+    new_box = list(enlarged.simulation_box_mm)
     enlarged_dir = root / f"domain_enlarged_{padding_factor:.2f}"
     write_project(enlarged, enlarged_dir)
     enlarged_path = enlarged_dir / "results.json"
     enlarged_result = None
+    enlarged_exec: dict[str, object] | None = None
     if enlarged_path.is_file():
         try:
             cached = json.loads(enlarged_path.read_text(encoding="utf-8"))
@@ -1549,26 +1931,29 @@ def verify_domain_convergence(
             enlarged_result = cached
     if enlarged_result is None:
         try:
-            enlarged_result = execute_project(
+            enlarged_exec = execute_project(
                 enlarged_dir, timeout_seconds=timeout_seconds
-            )["result"]
+            )
+            enlarged_result = enlarged_exec["result"]
         except subprocess.TimeoutExpired:
             report = {
                 "source": "OPENEMS_FDTD",
                 "status": "INCONCLUSIVE_TIMEOUT",
                 "real_runs_this_call": real_runs + 1,
+                "center_frequency_hz": center_hz,
                 "baseline_project_sha256": project.canonical_sha256,
                 "enlarged_project_sha256": enlarged.canonical_sha256,
                 "baseline_results": str(baseline_path),
                 "enlarged_results": None,
                 "timeout_seconds": timeout_seconds,
+                "geometry_invariant": True,
+                "mesh_step_invariant": True,
+                "invariant_mesh_step_mm": round(_mesh_step_mm(project), 6),
+                "summary": f"Enlarged domain timed out after {timeout_seconds}s.",
             }
-            (root / "domain_convergence.json").write_text(
-                json.dumps(report, indent=2) + "\n", encoding="utf-8"
-            )
+            _write_domain_reports(root, report)
             return report
         real_runs += 1
-    center_hz = (project.frequency_min_hz + project.frequency_max_hz) / 2
     baseline_index = min(
         range(501), key=lambda i: abs(baseline["frequency_hz"][i] - center_hz)
     )
@@ -1585,8 +1970,30 @@ def verify_domain_convergence(
         baseline["z_imag_ohm"][baseline_index]
         - enlarged_result["z_imag_ohm"][enlarged_index],
     ))
+    base_summary = _summarize_mesh_run(
+        "baseline", project, root, baseline,
+        target_frequency_hz=center_hz, target_s11_db=target_s11_db,
+        solver_metrics=baseline_exec.get("solver_metrics") if baseline_exec else None,
+        wall_time_s=baseline_exec.get("wall_time_s") if baseline_exec else None,
+        reused_existing=baseline_exec is None,
+    )
+    base_summary["padding_factor"] = 1.0
+    base_summary["simulation_box_mm"] = [round(float(v), 4) for v in project.simulation_box_mm]
+    base_summary["air_padding_mm"] = [round(float(p), 4) for p in _domain_air_padding_mm(project)]
+    enl_summary = _summarize_mesh_run(
+        f"expanded_{padding_factor:.2f}", enlarged, enlarged_dir, enlarged_result,
+        target_frequency_hz=center_hz, target_s11_db=target_s11_db,
+        solver_metrics=enlarged_exec.get("solver_metrics") if enlarged_exec else None,
+        wall_time_s=enlarged_exec.get("wall_time_s") if enlarged_exec else None,
+        reused_existing=enlarged_exec is None,
+    )
+    enl_summary["padding_factor"] = round(float(padding_factor), 4)
+    enl_summary["simulation_box_mm"] = [round(float(v), 4) for v in enlarged.simulation_box_mm]
+    enl_summary["air_padding_mm"] = [round(float(p), 4) for p in new_paddings]
+    pair = _compare_mesh_pair(base_summary, enl_summary, tolerances=tolerances, factor_key="padding_factor")
     report = {
         "source": "OPENEMS_FDTD",
+        "mode": "two_domain_check",
         "status": (
             "CONVERGED" if s11_delta <= s11_tolerance_db
             and impedance_delta <= impedance_tolerance_ohm else "NOT_CONVERGED"
@@ -1597,6 +2004,9 @@ def verify_domain_convergence(
         "baseline_box_mm": project.simulation_box_mm,
         "enlarged_box_mm": tuple(new_box),
         "effective_mesh_max_mm": effective_mesh_max_mm,
+        "geometry_invariant": True,
+        "mesh_step_invariant": True,
+        "invariant_mesh_step_mm": round(_mesh_step_mm(project), 6),
         "baseline_project_sha256": project.canonical_sha256,
         "enlarged_project_sha256": enlarged.canonical_sha256,
         "baseline_results": str(baseline_path),
@@ -1607,10 +2017,17 @@ def verify_domain_convergence(
         "impedance_delta_ohm": impedance_delta,
         "s11_tolerance_db": s11_tolerance_db,
         "impedance_tolerance_ohm": impedance_tolerance_ohm,
+        "tolerances": tolerances,
+        "domains": [base_summary, enl_summary],
+        "comparisons": [pair],
+        "failed_checks": pair["failed_checks"],
+        "summary": (
+            f"Two-domain comparison (1.0x -> {padding_factor:.2f}x): "
+            f"dS11@target={s11_delta:.3f} dB, |dZ|={impedance_delta:.3f} ohm, "
+            f"df_res={pair['freq_shift_mhz']:.3f} MHz."
+        ),
     }
-    (root / "domain_convergence.json").write_text(
-        json.dumps(report, indent=2) + "\n", encoding="utf-8"
-    )
+    _write_domain_reports(root, report)
     return report
 
 

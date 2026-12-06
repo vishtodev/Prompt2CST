@@ -24,6 +24,7 @@ from prompt2cst.openems_backend import (
     parse_solver_log,
     patch_dimensions,
     render_python,
+    verify_domain_convergence,
     verify_mesh_convergence,
     write_project,
 )
@@ -734,6 +735,262 @@ class OpenEMSPatchPipelineTests(unittest.TestCase):
         self.assertEqual(len(seen_cmds), 3)
         self.assertTrue(all(cmd[0:3] == ["docker", "run", "--rm"] for cmd in seen_cmds))
         self.assertEqual([m["cell_count"] for m in report["meshes"]], [56250, 100000, 225000])
+
+    def test_multi_domain_study_orchestration_invariance_reuse_and_reports(self) -> None:
+        base_project = build_project(
+            "patch",
+            2.45e9,
+            patch_length_mm=28.1781,
+            patch_width_mm=37.234,
+            feed_offset_mm=8.6687,
+        )
+
+        def fake_execute(candidate_dir, **_kwargs):
+            root = Path(candidate_dir)
+            project = OpenEMSProject.model_validate_json(
+                (root / "openems_plan.json").read_text(encoding="utf-8")
+            )
+            sx, sy, sz = project.simulation_box_mm
+            vol_ratio = (sx * sy * sz) / (
+                base_project.simulation_box_mm[0]
+                * base_project.simulation_box_mm[1]
+                * base_project.simulation_box_mm[2]
+            )
+            cells = int(round(113575 * vol_ratio))
+            res = _fake_openems_result(
+                project.canonical_sha256,
+                fmin=project.frequency_min_hz,
+                fmax=project.frequency_max_hz,
+                f_res_hz=2.453e9 if vol_ratio < 1.1 else 2.45294e9,
+                s11_min_db=-12.8 if vol_ratio < 1.1 else -13.1,
+                z_re=34.0,
+                z_im=10.4,
+            )
+            (root / "results.json").write_text(json.dumps(res), encoding="utf-8")
+            log_text = (
+                f"FDTD simulation size: 55x59x35 --> {cells} FDTD cells\n"
+                "[@ 40s] Timestep: 9800 || Speed: 25.0 MC/s || Energy: ~1e-18 (-45.00dB)\n"
+                "RunFDTD: end-criteria of -40.00dB reached after 9800 timesteps (-45.00dB)\n"
+                f"Time for 9800 iterations with {cells}.00 cells : 45.00 sec\n"
+            )
+            (root / "solver.log").write_text(log_text, encoding="utf-8")
+            return {
+                "status": "COMPLETED",
+                "result": res,
+                "wall_time_s": 46.5,
+                "solver_metrics": parse_solver_log(log_text),
+            }
+
+        with TemporaryDirectory() as tmpdir:
+            src_dir = Path(tmpdir) / "cand"
+            study_dir = Path(tmpdir) / "domain_study"
+            write_project(base_project, src_dir)
+            with self.assertRaisesRegex(ValueError, "between 1.0 and 2.0"):
+                verify_domain_convergence(src_dir, factors=(0.8, 1.25))
+            with self.assertRaisesRegex(ValueError, "strictly increasing"):
+                verify_domain_convergence(src_dir, factors=(1.25, 1.25))
+
+            with patch("prompt2cst.openems_backend.execute_project", side_effect=fake_execute) as runner:
+                out = io.StringIO()
+                with redirect_stdout(out):
+                    code = cli_main([
+                        "openems-verify-domain",
+                        str(src_dir),
+                        "--factors", "1.0", "1.25", "1.5",
+                        "--output-dir", str(study_dir),
+                        "--target-freq", "2.45",
+                    ])
+            self.assertEqual(code, 0)
+            self.assertEqual(runner.call_count, 3)
+            report = json.loads(out.getvalue())
+            self.assertEqual(report["status"], "CONVERGED")
+            self.assertTrue(report["geometry_invariant"])
+            self.assertTrue(report["mesh_step_invariant"])
+            self.assertTrue(report["cell_count_changed_due_to_domain_expansion"])
+            self.assertEqual(
+                [d["label"] for d in report["domains"]],
+                ["baseline", "expanded_1.25", "expanded_1.50"],
+            )
+            steps = {d["mesh_step_mm"] for d in report["domains"]}
+            self.assertEqual(len(steps), 1)
+            self.assertEqual(report["domains"][0]["cell_count_delta"], 0)
+            self.assertGreater(report["domains"][2]["cell_count_delta"], 0)
+            self.assertTrue((study_dir / "domain_convergence.json").is_file())
+            md_path = study_dir / "domain_convergence_report.md"
+            self.assertTrue(md_path.is_file())
+            md_text = md_path.read_text(encoding="utf-8")
+            self.assertIn("Prompt2CST openEMS Air-Domain / PML Convergence Report", md_text)
+            self.assertIn("expanded_1.25 -> expanded_1.50", md_text)
+            for dom in report["domains"]:
+                self.assertTrue(Path(dom["artifacts"]["results"]).is_file())
+                self.assertTrue(Path(dom["artifacts"]["solver_log"]).is_file())
+
+            with patch("prompt2cst.openems_backend.execute_project", side_effect=fake_execute) as runner:
+                reused = verify_domain_convergence(
+                    src_dir,
+                    factors=(1.0, 1.25, 1.5),
+                    output_dir=study_dir,
+                    reuse_existing=True,
+                )
+            runner.assert_not_called()
+            self.assertEqual(reused["real_runs_this_call"], 0)
+            self.assertEqual(reused["status"], "CONVERGED")
+
+    def test_multi_domain_study_marks_failed_on_tolerance_solver_error_and_timeout(self) -> None:
+        base_project = build_project("patch", 2.45e9)
+
+        def fake_sensitive_domain(candidate_dir, **_kwargs):
+            root = Path(candidate_dir)
+            project = OpenEMSProject.model_validate_json(
+                (root / "openems_plan.json").read_text(encoding="utf-8")
+            )
+            large = project.simulation_box_mm[0] > base_project.simulation_box_mm[0] * 1.15
+            res = _fake_openems_result(
+                project.canonical_sha256,
+                fmin=project.frequency_min_hz,
+                fmax=project.frequency_max_hz,
+                f_res_hz=2.45e9 if not large else 2.47e9,
+                s11_min_db=-12.5 if not large else -9.0,
+            )
+            (root / "results.json").write_text(json.dumps(res), encoding="utf-8")
+            return {"status": "COMPLETED", "result": res}
+
+        with TemporaryDirectory() as tmpdir:
+            src_dir = Path(tmpdir) / "cand"
+            write_project(base_project, src_dir)
+
+            tol_dir = Path(tmpdir) / "study_tol_fail"
+            with patch("prompt2cst.openems_backend.execute_project", side_effect=fake_sensitive_domain):
+                out = io.StringIO()
+                with redirect_stdout(out):
+                    code = cli_main([
+                        "openems-verify-domain",
+                        str(src_dir),
+                        "--factors", "1.0", "1.25", "1.5",
+                        "--output-dir", str(tol_dir),
+                        "--freq-tol-mhz", "10.0",
+                    ])
+            self.assertEqual(code, 1)
+            tol_report = json.loads(out.getvalue())
+            self.assertEqual(tol_report["status"], "FAILED")
+            self.assertEqual(tol_report["failure_reason"], "tolerance_exceeded")
+            self.assertIn("target_s11_pass_flip", tol_report["failed_checks"])
+
+            def fake_fail_largest(candidate_dir, **_kwargs):
+                root = Path(candidate_dir)
+                project = OpenEMSProject.model_validate_json(
+                    (root / "openems_plan.json").read_text(encoding="utf-8")
+                )
+                if "1.50" in str(root):
+                    raise RuntimeError("OPENEMS_NOT_CONVERGED: final energy did not reach -40 dB")
+                res = _fake_openems_result(
+                    project.canonical_sha256,
+                    fmin=project.frequency_min_hz,
+                    fmax=project.frequency_max_hz,
+                    f_res_hz=2.45e9,
+                    s11_min_db=-12.8,
+                )
+                (root / "results.json").write_text(json.dumps(res), encoding="utf-8")
+                return {"status": "COMPLETED", "result": res}
+
+            err_dir = Path(tmpdir) / "study_err_fail"
+            with patch("prompt2cst.openems_backend.execute_project", side_effect=fake_fail_largest):
+                err_report = verify_domain_convergence(
+                    src_dir, factors=(1.0, 1.25, 1.5), output_dir=err_dir
+                )
+            self.assertEqual(err_report["status"], "FAILED")
+            self.assertEqual(err_report["failure_reason"], "solver_execution")
+            self.assertEqual(err_report["domains"][0]["status"], "COMPLETED")
+            self.assertEqual(err_report["domains"][2]["status"], "FAILED")
+            self.assertIn("OPENEMS_NOT_CONVERGED", err_report["domains"][2]["error"])
+
+            def fake_timeout_largest(candidate_dir, **_kwargs):
+                root = Path(candidate_dir)
+                project = OpenEMSProject.model_validate_json(
+                    (root / "openems_plan.json").read_text(encoding="utf-8")
+                )
+                if "1.50" in str(root):
+                    raise subprocess.TimeoutExpired(cmd="docker", timeout=30)
+                res = _fake_openems_result(
+                    project.canonical_sha256,
+                    fmin=project.frequency_min_hz,
+                    fmax=project.frequency_max_hz,
+                    f_res_hz=2.45e9,
+                    s11_min_db=-12.8,
+                )
+                (root / "results.json").write_text(json.dumps(res), encoding="utf-8")
+                return {"status": "COMPLETED", "result": res}
+
+            to_dir = Path(tmpdir) / "study_timeout"
+            with patch("prompt2cst.openems_backend.execute_project", side_effect=fake_timeout_largest):
+                to_report = verify_domain_convergence(
+                    src_dir, factors=(1.0, 1.25, 1.5), output_dir=to_dir, timeout_seconds=30
+                )
+            self.assertEqual(to_report["status"], "FAILED")
+            self.assertEqual(to_report["failure_reason"], "solver_timeout")
+            self.assertTrue(to_report["domains"][2]["timed_out"])
+
+    def test_multi_domain_study_with_mocked_docker_execution_boundary(self) -> None:
+        base_project = build_project("patch", 2.45e9)
+        docker_status = {
+            "available": True,
+            "execution_backend": "docker",
+            "docker_image": "prompt2cst/openems:v0.37.0",
+            "docker_executable": "docker",
+        }
+        seen_cmds: list[list[str]] = []
+
+        class FakeDockerProc:
+            returncode = 0
+            pid = 888
+
+            def __init__(self, cmd, cwd=None, stdout=None, **_kwargs):
+                seen_cmds.append(list(cmd))
+                self._cwd = Path(cwd)
+                self._stdout = stdout
+
+            def communicate(self, timeout=None):
+                project = OpenEMSProject.model_validate_json(
+                    (self._cwd / "openems_plan.json").read_text(encoding="utf-8")
+                )
+                sx, sy, sz = project.simulation_box_mm
+                cells = int(round((sx * sy * sz) / 6.5))
+                if self._stdout is not None:
+                    self._stdout.write(
+                        (
+                            f"FDTD simulation size: 60x64x40 --> {cells} FDTD cells\n"
+                            "[@ 20s] Timestep: 9000 || Speed: 28.0 MC/s || Energy: ~1e-18 (-44.00dB)\n"
+                            "RunFDTD: end-criteria of -40.00dB reached after 9000 timesteps (-44.00dB)\n"
+                            f"Time for 9000 iterations with {cells}.00 cells : 32.00 sec\n"
+                        ).encode("utf-8")
+                    )
+                    self._stdout.flush()
+                res = _fake_openems_result(
+                    project.canonical_sha256,
+                    fmin=project.frequency_min_hz,
+                    fmax=project.frequency_max_hz,
+                    f_res_hz=2.453e9,
+                    s11_min_db=-13.1,
+                )
+                (self._cwd / "results.json").write_text(json.dumps(res), encoding="utf-8")
+                return (b"", b"")
+
+        with TemporaryDirectory() as tmpdir:
+            src_dir = Path(tmpdir) / "cand"
+            study_dir = Path(tmpdir) / "domain_docker"
+            write_project(base_project, src_dir)
+            with patch("prompt2cst.openems_backend.backend_status", return_value=docker_status), patch(
+                "prompt2cst.openems_backend.subprocess.Popen", side_effect=FakeDockerProc
+            ), patch("prompt2cst.openems_backend.shutil.disk_usage") as du:
+                du.return_value = type("Disk", (), {"free": 20_000_000_000})()
+                report = verify_domain_convergence(
+                    src_dir, factors=(1.0, 1.25, 1.5), output_dir=study_dir
+                )
+        self.assertEqual(report["status"], "CONVERGED")
+        self.assertEqual(len(seen_cmds), 3)
+        self.assertTrue(all(cmd[0:3] == ["docker", "run", "--rm"] for cmd in seen_cmds))
+        self.assertTrue(report["cell_count_changed_due_to_domain_expansion"])
+        self.assertEqual(len({d["mesh_step_mm"] for d in report["domains"]}), 1)
 
 
 if __name__ == "__main__":
