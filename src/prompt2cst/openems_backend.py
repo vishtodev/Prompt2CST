@@ -99,7 +99,7 @@ class OpenEMSProject(_StrictModel):
         "PML_8", "PML_8", "PML_8", "PML_8", "PML_8", "PML_8"
     )
     mesh_max_mm: float = Field(gt=0)
-    mesh_refinement_factor: float = Field(default=1.0, ge=1.0, le=3.0)
+    mesh_refinement_factor: float = Field(default=1.0, ge=0.5, le=3.0)
     simulation_box_mm: tuple[float, float, float]
     materials: list[Material]
     primitives: list[Primitive]
@@ -282,8 +282,8 @@ def build_project(
         raise ValueError("center_frequency_hz must be positive")
     if not 0 < bandwidth_fraction < 1:
         raise ValueError("bandwidth_fraction must be between zero and one")
-    if not 1.0 <= mesh_refinement_factor <= 3.0:
-        raise ValueError("mesh_refinement_factor must be between 1.0 and 3.0")
+    if not 0.5 <= mesh_refinement_factor <= 3.0:
+        raise ValueError("mesh_refinement_factor must be between 0.5 and 3.0")
     if not 0.6 <= pifa_length_scale <= 1.6:
         raise ValueError("pifa_length_scale must be between 0.6 and 1.6")
     if not 0.05 <= pifa_feed_fraction <= 0.95:
@@ -391,6 +391,7 @@ def execute_project(
     if result_path.is_file():
         result_path.unlink()
     run_started_ns = time.time_ns()
+    run_started_monotonic = time.monotonic()
     log_path = root / "solver.log"
     use_docker = status.get("execution_backend") == "docker"
     container_name = f"p2c-openems-{uuid.uuid4().hex[:12]}"
@@ -441,10 +442,9 @@ def execute_project(
                 os.killpg(process.pid, signal.SIGKILL)
             process.communicate()
             raise
-    with log_path.open("rb") as log_file:
-        log_file.seek(0, os.SEEK_END)
-        log_file.seek(max(0, log_file.tell() - 4000))
-        log_tail = log_file.read().decode("utf-8", errors="replace")
+    wall_time_s = round(time.monotonic() - run_started_monotonic, 3)
+    full_log = log_path.read_text(encoding="utf-8", errors="replace")
+    log_tail = full_log[-4000:]
     if process.returncode != 0:
         raise RuntimeError(
             f"openEMS execution failed (see {log_path}): " + log_tail
@@ -461,6 +461,66 @@ def execute_project(
         "result": result,
         "solver_log": str(log_path),
         "stdout_tail": log_tail[-2000:],
+        "wall_time_s": wall_time_s,
+        "solver_metrics": parse_solver_log(full_log),
+    }
+
+
+def parse_solver_log(log_text: str) -> dict[str, object]:
+    """Parse cell counts, timesteps, energy decay, and runtime from solver.log."""
+    grid_match = re.search(
+        r"FDTD simulation size:\s*(\d+)x(\d+)x(\d+)\s*-->\s*(\d+)\s*FDTD cells",
+        log_text,
+    )
+    grid_dims = (
+        [int(grid_match.group(1)), int(grid_match.group(2)), int(grid_match.group(3))]
+        if grid_match
+        else None
+    )
+    cell_count = int(grid_match.group(4)) if grid_match else None
+
+    ts_match = re.search(r"FDTD timestep is:\s*([0-9.eE+-]+)\s*s", log_text)
+    timestep_s = float(ts_match.group(1)) if ts_match else None
+
+    end_match = re.search(
+        r"RunFDTD:\s*end-criteria.*?reached after\s*(\d+)\s*timesteps\s*\(-\s*([0-9.]+)dB\)",
+        log_text,
+    )
+    timesteps_executed: int | None = None
+    energy_decay_db: float | None = None
+    end_criteria_reached = False
+    if end_match:
+        end_criteria_reached = True
+        timesteps_executed = int(end_match.group(1))
+        energy_decay_db = -float(end_match.group(2))
+    else:
+        ts_all = re.findall(r"Timestep:\s*(\d+)", log_text)
+        if ts_all:
+            timesteps_executed = int(ts_all[-1])
+        en_all = re.findall(r"Energy:.*?\(-\s*([0-9.]+)dB\)", log_text)
+        if en_all:
+            energy_decay_db = -float(en_all[-1])
+
+    rt_match = re.search(r"Time for \d+ iterations.*?:\s*([0-9.]+)\s*sec", log_text)
+    solver_runtime_s = float(rt_match.group(1)) if rt_match else None
+
+    spd_match = re.search(r"Speed:\s*([0-9.]+)\s*MCells/s", log_text)
+    speed_mcells = float(spd_match.group(1)) if spd_match else None
+
+    converged = bool(
+        end_criteria_reached
+        or (energy_decay_db is not None and energy_decay_db <= -40.0)
+    )
+    return {
+        "grid_dimensions": grid_dims,
+        "cell_count": cell_count,
+        "timestep_s": timestep_s,
+        "timesteps_executed": timesteps_executed,
+        "energy_decay_db": energy_decay_db,
+        "end_criteria_reached": end_criteria_reached,
+        "converged": converged,
+        "solver_runtime_s": solver_runtime_s,
+        "speed_mcells_per_s": speed_mcells,
     }
 
 
@@ -838,26 +898,466 @@ def search_pifa(
                 fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
 
+def _mesh_step_mm(project: OpenEMSProject) -> float:
+    sx, sy, sz = project.simulation_box_mm
+    return min(project.mesh_max_mm, sx / 20.0, sy / 20.0, sz / 20.0) / project.mesh_refinement_factor
+
+
+def _project_with_mesh_factor(project: OpenEMSProject, factor: float) -> OpenEMSProject:
+    updated = OpenEMSProject.model_validate({
+        **project.model_dump(mode="python"),
+        "mesh_refinement_factor": float(factor),
+    })
+    invariant_fields = (
+        "family", "frequency_min_hz", "frequency_max_hz", "unit_m",
+        "boundary", "mesh_max_mm", "simulation_box_mm", "materials",
+        "primitives", "port", "nf2ff", "solver_recipe_version",
+    )
+    for field in invariant_fields:
+        if getattr(updated, field) != getattr(project, field):
+            raise RuntimeError(f"mesh variant modified invariant field: {field}")
+    return updated
+
+
+def _summarize_mesh_run(
+    label: str,
+    project: OpenEMSProject,
+    mesh_dir: Path,
+    result: dict[str, object],
+    *,
+    target_frequency_hz: float,
+    target_s11_db: float,
+    solver_metrics: dict[str, object] | None = None,
+    wall_time_s: float | None = None,
+    reused_existing: bool = False,
+) -> dict[str, object]:
+    log_path = mesh_dir / "solver.log"
+    if solver_metrics is None and log_path.is_file():
+        solver_metrics = parse_solver_log(log_path.read_text(encoding="utf-8", errors="replace"))
+    parsed_log = solver_metrics or {}
+    rf = extract_openems_metrics(result, target_frequency_hz, target_s11_db=target_s11_db)
+    z_re = float(rf["z_real"])
+    z_im = float(rf["z_imag"])
+    z_re_res = float(rf["z_real_at_resonance"])
+    z_im_res = float(rf["z_imag_at_resonance"])
+    return {
+        "label": label,
+        "status": "COMPLETED",
+        "mesh_refinement_factor": round(float(project.mesh_refinement_factor), 4),
+        "mesh_step_mm": round(_mesh_step_mm(project), 6),
+        "project_sha256": project.canonical_sha256,
+        "reused_existing": reused_existing,
+        "grid_dimensions": parsed_log.get("grid_dimensions"),
+        "cell_count": parsed_log.get("cell_count"),
+        "timestep_s": parsed_log.get("timestep_s"),
+        "timesteps_executed": parsed_log.get("timesteps_executed"),
+        "energy_decay_db": parsed_log.get("energy_decay_db"),
+        "solver_converged": parsed_log.get("converged") if parsed_log else None,
+        "solver_runtime_s": parsed_log.get("solver_runtime_s"),
+        "speed_mcells_per_s": parsed_log.get("speed_mcells_per_s"),
+        "wall_time_s": wall_time_s,
+        "f_res_ghz": rf["f_res_ghz"],
+        "best_frequency_hz": rf["best_frequency_hz"],
+        "best_s11_db": rf["best_s11_db"],
+        "s11_at_target_db": rf["target_s11_db_at_center"],
+        "bandwidth_mhz": rf["bandwidth_mhz"],
+        "resonance_bandwidth_mhz": rf["resonance_bandwidth_mhz"],
+        "z_real": z_re,
+        "z_imag": z_im,
+        "z_real_at_resonance": z_re_res,
+        "z_imag_at_resonance": z_im_res,
+        "vswr": rf["vswr"],
+        "target_s11_met": bool(float(rf["target_s11_db_at_center"]) <= target_s11_db),
+        "best_s11_met": bool(float(rf["best_s11_db"]) <= target_s11_db),
+        "artifacts": {
+            "project_dir": str(mesh_dir),
+            "plan": str(mesh_dir / "openems_plan.json"),
+            "script": str(mesh_dir / "run_openems.py"),
+            "results": str(mesh_dir / "results.json"),
+            "solver_log": str(log_path) if log_path.is_file() else None,
+        },
+    }
+
+
+def _compare_mesh_pair(
+    coarse: dict[str, object],
+    fine: dict[str, object],
+    *,
+    tolerances: dict[str, float],
+) -> dict[str, object]:
+    signed_freq_mhz = round((float(fine["f_res_ghz"]) - float(coarse["f_res_ghz"])) * 1000.0, 4)
+    freq_shift_mhz = round(abs(signed_freq_mhz), 4)
+    signed_best_s11_db = round(float(fine["best_s11_db"]) - float(coarse["best_s11_db"]), 4)
+    best_s11_delta_db = round(abs(signed_best_s11_db), 4)
+    signed_target_s11_db = round(float(fine["s11_at_target_db"]) - float(coarse["s11_at_target_db"]), 4)
+    target_s11_delta_db = round(abs(signed_target_s11_db), 4)
+    impedance_delta_ohm = round(
+        abs(complex(
+            float(fine["z_real"]) - float(coarse["z_real"]),
+            float(fine["z_imag"]) - float(coarse["z_imag"]),
+        )),
+        4,
+    )
+    resonance_impedance_delta_ohm = round(
+        abs(complex(
+            float(fine["z_real_at_resonance"]) - float(coarse["z_real_at_resonance"]),
+            float(fine["z_imag_at_resonance"]) - float(coarse["z_imag_at_resonance"]),
+        )),
+        4,
+    )
+    signed_vswr = round(float(fine["vswr"]) - float(coarse["vswr"]), 4)
+    vswr_delta = round(abs(signed_vswr), 4)
+
+    bw_a = float(coarse.get("bandwidth_mhz") or 0.0)
+    bw_b = float(fine.get("bandwidth_mhz") or 0.0)
+    bandwidth_delta_mhz = round(abs(bw_b - bw_a), 3) if bw_a > 0.0 and bw_b > 0.0 else None
+
+    rbw_a = float(coarse.get("resonance_bandwidth_mhz") or 0.0)
+    rbw_b = float(fine.get("resonance_bandwidth_mhz") or 0.0)
+    res_bandwidth_delta_mhz = round(abs(rbw_b - rbw_a), 3) if rbw_a > 0.0 and rbw_b > 0.0 else None
+
+    checks = {
+        "freq_shift": freq_shift_mhz <= tolerances["freq_tolerance_mhz"],
+        "s11_at_target": target_s11_delta_db <= tolerances["s11_tolerance_db"],
+        "s11_at_resonance": best_s11_delta_db <= tolerances["s11_res_tolerance_db"],
+        "impedance_at_target": impedance_delta_ohm <= tolerances["impedance_tolerance_ohm"],
+        "vswr": vswr_delta <= tolerances["vswr_tolerance"],
+    }
+    if bandwidth_delta_mhz is not None:
+        checks["bandwidth"] = bandwidth_delta_mhz <= tolerances["bandwidth_tolerance_mhz"]
+    failed_checks = [name for name, ok in checks.items() if not ok]
+
+    return {
+        "from_label": coarse["label"],
+        "to_label": fine["label"],
+        "from_factor": coarse["mesh_refinement_factor"],
+        "to_factor": fine["mesh_refinement_factor"],
+        "freq_shift_mhz": freq_shift_mhz,
+        "signed_freq_shift_mhz": signed_freq_mhz,
+        "best_s11_delta_db": best_s11_delta_db,
+        "signed_best_s11_delta_db": signed_best_s11_db,
+        "s11_delta_db": target_s11_delta_db,
+        "signed_target_s11_delta_db": signed_target_s11_db,
+        "impedance_delta_ohm": impedance_delta_ohm,
+        "resonance_impedance_delta_ohm": resonance_impedance_delta_ohm,
+        "vswr_delta": vswr_delta,
+        "signed_vswr_delta": signed_vswr,
+        "bandwidth_delta_mhz": bandwidth_delta_mhz,
+        "resonance_bandwidth_delta_mhz": res_bandwidth_delta_mhz,
+        "checks": checks,
+        "failed_checks": failed_checks,
+        "within_all_tolerances": not failed_checks,
+    }
+
+
+def _render_mesh_convergence_markdown(report: dict[str, object]) -> str:
+    lines = [
+        "# Prompt2CST openEMS Mesh Convergence Report",
+        "",
+        f"- **Status:** `{report['status']}`",
+        f"- **Source Provenance:** `{report['source']}`",
+        f"- **Target Frequency:** `{float(report['center_frequency_hz']) / 1e9:.4f} GHz`",
+        f"- **Geometry Invariant:** `{report.get('geometry_invariant', True)}`",
+        f"- **Assessment Basis:** `{report.get('assessment_basis', 'pairwise')}`",
+    ]
+    tolerances = report.get("tolerances")
+    if isinstance(tolerances, dict):
+        lines.append(
+            "- **Tolerances:** "
+            f"`|df_res| <= {tolerances.get('freq_tolerance_mhz')} MHz`, "
+            f"`|dS11@res| <= {tolerances.get('s11_res_tolerance_db')} dB`, "
+            f"`|dS11@target| <= {tolerances.get('s11_tolerance_db')} dB`, "
+            f"`|dZ@target| <= {tolerances.get('impedance_tolerance_ohm')} ohm`, "
+            f"`|dVSWR| <= {tolerances.get('vswr_tolerance')}`, "
+            f"`|dBW| <= {tolerances.get('bandwidth_tolerance_mhz')} MHz`"
+        )
+    meshes = report.get("meshes") or []
+    if isinstance(meshes, list) and meshes:
+        lines.extend([
+            "",
+            "## Mesh Configurations and Solver Results",
+            "",
+            "| Mesh | Factor | Step (mm) | Grid | Cells | Timesteps | Decay (dB) | Solver Time (s) | f_res (GHz) | S11@res (dB) | S11@target (dB) | BW (MHz) | Zin@target (ohm) | VSWR | Status |",
+            "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+        ])
+        for m in meshes:
+            if m.get("status") != "COMPLETED":
+                lines.append(
+                    f"| {m.get('label')} | {m.get('mesh_refinement_factor')} | {m.get('mesh_step_mm')} | "
+                    f"- | - | - | - | - | - | - | - | - | - | - | `{m.get('status')}` |"
+                )
+                continue
+            grid = "x".join(str(v) for v in m["grid_dimensions"]) if m.get("grid_dimensions") else "-"
+            cells = m.get("cell_count") if m.get("cell_count") is not None else "-"
+            ts = m.get("timesteps_executed") if m.get("timesteps_executed") is not None else "-"
+            decay = f"{m['energy_decay_db']:.2f}" if m.get("energy_decay_db") is not None else "-"
+            rt = (
+                f"{m['solver_runtime_s']:.2f}"
+                if m.get("solver_runtime_s") is not None
+                else (f"{m['wall_time_s']:.2f}" if m.get("wall_time_s") is not None else "-")
+            )
+            zin = f"{float(m['z_real']):.2f}{float(m['z_imag']):+.2f}j"
+            lines.append(
+                f"| {m['label']} | {m['mesh_refinement_factor']} | {m['mesh_step_mm']:.4f} | "
+                f"{grid} | {cells} | {ts} | {decay} | {rt} | "
+                f"{float(m['f_res_ghz']):.5f} | {float(m['best_s11_db']):.4f} | "
+                f"{float(m['s11_at_target_db']):.4f} | {float(m['bandwidth_mhz']):.2f} | "
+                f"{zin} | {float(m['vswr']):.4f} | `{m['status']}` |"
+            )
+    comparisons = report.get("comparisons") or []
+    if isinstance(comparisons, list) and comparisons:
+        lines.extend([
+            "",
+            "## Mesh Refinement Differences",
+            "",
+            "| Transition | df_res (MHz) | dS11@res (dB) | dS11@target (dB) | dBW (MHz) | |dZ| (ohm) | dVSWR | Within Tolerances | Failed Checks |",
+            "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+        ])
+        for c in comparisons:
+            bw = f"{c['bandwidth_delta_mhz']:.2f}" if c.get("bandwidth_delta_mhz") is not None else "n/a"
+            failed = ", ".join(c.get("failed_checks") or []) or "none"
+            lines.append(
+                f"| {c['from_label']} -> {c['to_label']} | {c['freq_shift_mhz']:.3f} ({c['signed_freq_shift_mhz']:+.3f}) | "
+                f"{c['best_s11_delta_db']:.3f} | {c['s11_delta_db']:.3f} | {bw} | "
+                f"{c['impedance_delta_ohm']:.3f} | {c['vswr_delta']:.3f} | "
+                f"`{c['within_all_tolerances']}` | {failed} |"
+            )
+    failed_checks = report.get("failed_checks") or []
+    lines.extend([
+        "",
+        "## Conclusion",
+        "",
+        f"- **Summary:** {report.get('summary', report['status'])}",
+    ])
+    if failed_checks:
+        lines.append(f"- **Failed Checks:** `{', '.join(str(x) for x in failed_checks)}`")
+    if isinstance(meshes, list) and meshes:
+        lines.append("")
+        lines.append("### Raw Solver Output Paths")
+        for m in meshes:
+            art = m.get("artifacts") or {}
+            lines.append(f"- `{m.get('label')}`: `{art.get('project_dir')}`")
+    return "\n".join(lines) + "\n"
+
+
+def _write_mesh_reports(root: Path, report: dict[str, object]) -> None:
+    json_path = root / "mesh_convergence.json"
+    md_path = root / "mesh_convergence_report.md"
+    report.setdefault("report_json", str(json_path))
+    report.setdefault("report_markdown", str(md_path))
+    json_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    md_path.write_text(_render_mesh_convergence_markdown(report), encoding="utf-8")
+
+
+def _mesh_labels(factors: list[float]) -> list[str]:
+    if len(factors) == 3:
+        return ["coarse", "medium", "fine"]
+    if len(factors) == 2:
+        return ["baseline", "refined"]
+    return [f"mesh_{idx + 1}" for idx in range(len(factors))]
+
+
 def verify_mesh_convergence(
     project_dir: str | Path,
     *,
     refinement_factor: float = 1.5,
+    factors: tuple[float, ...] | list[float] | None = None,
+    output_dir: str | Path | None = None,
+    target_frequency_hz: float | None = None,
+    target_s11_db: float = -10.0,
     timeout_seconds: int = 1200,
     s11_tolerance_db: float = 1.0,
+    s11_res_tolerance_db: float = 1.5,
+    freq_tolerance_mhz: float = 10.0,
     impedance_tolerance_ohm: float = 10.0,
+    vswr_tolerance: float = 0.25,
+    bandwidth_tolerance_mhz: float = 10.0,
+    reuse_existing: bool = True,
 ) -> dict[str, object]:
-    """Compare two independently solved meshes at the centre frequency."""
-    if not 1.0 < refinement_factor <= 3.0:
-        raise ValueError("refinement_factor must be greater than 1 and at most 3")
+    """Run and compare one or multiple FDTD mesh resolutions for the same design."""
     root = Path(project_dir).resolve()
     plan_path = root / "openems_plan.json"
     if not plan_path.is_file():
         raise FileNotFoundError("generated openEMS plan is required")
     project = OpenEMSProject.model_validate_json(plan_path.read_text(encoding="utf-8"))
+    center_hz = (
+        float(target_frequency_hz)
+        if target_frequency_hz is not None
+        else (project.frequency_min_hz + project.frequency_max_hz) / 2.0
+    )
+    tolerances = {
+        "freq_tolerance_mhz": float(freq_tolerance_mhz),
+        "s11_tolerance_db": float(s11_tolerance_db),
+        "s11_res_tolerance_db": float(s11_res_tolerance_db),
+        "impedance_tolerance_ohm": float(impedance_tolerance_ohm),
+        "vswr_tolerance": float(vswr_tolerance),
+        "bandwidth_tolerance_mhz": float(bandwidth_tolerance_mhz),
+    }
+
+    if factors is not None:
+        factor_list = [float(f) for f in factors]
+        if len(factor_list) < 2:
+            raise ValueError("factors must contain at least two distinct mesh refinement factors")
+        if any(not 0.5 <= f <= 3.0 for f in factor_list):
+            raise ValueError("all mesh factors must be between 0.5 and 3.0")
+        if any(b <= a for a, b in zip(factor_list, factor_list[1:])):
+            raise ValueError("factors must be strictly increasing from coarse to fine")
+
+        study_root = Path(output_dir).resolve() if output_dir is not None else root / "mesh_study"
+        study_root.mkdir(parents=True, exist_ok=True)
+        labels = _mesh_labels(factor_list)
+        meshes: list[dict[str, object]] = []
+        real_runs = 0
+        had_timeout = False
+        had_failure = False
+
+        for idx, (label, factor) in enumerate(zip(labels, factor_list), start=1):
+            variant = _project_with_mesh_factor(project, factor)
+            mesh_dir = study_root / f"{idx:02d}_{label}_factor_{factor:.2f}"
+            write_project(variant, mesh_dir)
+            result_path = mesh_dir / "results.json"
+            cached_result = None
+            if reuse_existing and result_path.is_file():
+                try:
+                    candidate = json.loads(result_path.read_text(encoding="utf-8"))
+                    validate_result(candidate, variant)
+                except (RuntimeError, ValueError, TypeError, json.JSONDecodeError):
+                    pass
+                else:
+                    cached_result = candidate
+
+            if cached_result is not None:
+                meshes.append(
+                    _summarize_mesh_run(
+                        label, variant, mesh_dir, cached_result,
+                        target_frequency_hz=center_hz, target_s11_db=target_s11_db,
+                        reused_existing=True,
+                    )
+                )
+                continue
+
+            try:
+                exec_out = execute_project(mesh_dir, timeout_seconds=timeout_seconds)
+            except subprocess.TimeoutExpired:
+                real_runs += 1
+                had_timeout = True
+                meshes.append({
+                    "label": label,
+                    "status": "INCONCLUSIVE_TIMEOUT",
+                    "mesh_refinement_factor": round(factor, 4),
+                    "mesh_step_mm": round(_mesh_step_mm(variant), 6),
+                    "project_sha256": variant.canonical_sha256,
+                    "error": f"openEMS timed out after {timeout_seconds}s",
+                    "artifacts": {
+                        "project_dir": str(mesh_dir),
+                        "plan": str(mesh_dir / "openems_plan.json"),
+                        "script": str(mesh_dir / "run_openems.py"),
+                        "results": None,
+                        "solver_log": str(mesh_dir / "solver.log") if (mesh_dir / "solver.log").is_file() else None,
+                    },
+                })
+            except (RuntimeError, ValueError, OSError) as exc:
+                real_runs += 1
+                had_failure = True
+                meshes.append({
+                    "label": label,
+                    "status": "FAILED",
+                    "mesh_refinement_factor": round(factor, 4),
+                    "mesh_step_mm": round(_mesh_step_mm(variant), 6),
+                    "project_sha256": variant.canonical_sha256,
+                    "error": f"{type(exc).__name__}: {exc}",
+                    "artifacts": {
+                        "project_dir": str(mesh_dir),
+                        "plan": str(mesh_dir / "openems_plan.json"),
+                        "script": str(mesh_dir / "run_openems.py"),
+                        "results": str(result_path) if result_path.is_file() else None,
+                        "solver_log": str(mesh_dir / "solver.log") if (mesh_dir / "solver.log").is_file() else None,
+                    },
+                })
+            else:
+                real_runs += 1
+                meshes.append(
+                    _summarize_mesh_run(
+                        label, variant, mesh_dir, exec_out["result"],
+                        target_frequency_hz=center_hz, target_s11_db=target_s11_db,
+                        solver_metrics=exec_out.get("solver_metrics"),
+                        wall_time_s=exec_out.get("wall_time_s"),
+                        reused_existing=False,
+                    )
+                )
+
+        completed = [m for m in meshes if m.get("status") == "COMPLETED"]
+        comparisons: list[dict[str, object]] = []
+        for idx in range(len(meshes) - 1):
+            if meshes[idx].get("status") == "COMPLETED" and meshes[idx + 1].get("status") == "COMPLETED":
+                comparisons.append(_compare_mesh_pair(meshes[idx], meshes[idx + 1], tolerances=tolerances))
+        if len(meshes) >= 3 and meshes[0].get("status") == "COMPLETED" and meshes[-1].get("status") == "COMPLETED":
+            span = _compare_mesh_pair(meshes[0], meshes[-1], tolerances=tolerances)
+            span["span_comparison"] = True
+            comparisons.append(span)
+
+        adjacent = [c for c in comparisons if not c.get("span_comparison")]
+        failed_checks: list[str] = []
+        if had_failure:
+            status = "FAILED"
+            failed_checks.append("solver_execution")
+            summary = "One or more mesh resolutions failed to solve cleanly; results are not converged."
+        elif had_timeout or len(completed) < len(meshes):
+            status = "INCONCLUSIVE_TIMEOUT"
+            failed_checks.append("solver_timeout")
+            summary = "One or more mesh resolutions timed out; convergence is inconclusive."
+        else:
+            finest_pair = adjacent[-1]
+            failed_checks.extend(finest_pair["failed_checks"])
+            med_mesh, fine_mesh = completed[-2], completed[-1]
+            if med_mesh["solver_converged"] is False or fine_mesh["solver_converged"] is False:
+                failed_checks.append("fdtd_energy_decay")
+            if med_mesh["best_s11_met"] != fine_mesh["best_s11_met"]:
+                failed_checks.append("target_s11_pass_flip")
+            if not failed_checks:
+                status = "CONVERGED"
+                summary = (
+                    f"Finest transition ({finest_pair['from_label']} -> {finest_pair['to_label']}) "
+                    f"is within all configured tolerances: |df_res|={finest_pair['freq_shift_mhz']} MHz, "
+                    f"|dS11@res|={finest_pair['best_s11_delta_db']} dB, "
+                    f"|dS11@target|={finest_pair['s11_delta_db']} dB, "
+                    f"|dZ|={finest_pair['impedance_delta_ohm']} ohm."
+                )
+            else:
+                status = "NOT_CONVERGED"
+                summary = (
+                    f"Finest transition ({finest_pair['from_label']} -> {finest_pair['to_label']}) "
+                    f"exceeded tolerances ({', '.join(failed_checks)}); unresolved mesh sensitivity remains."
+                )
+
+        report: dict[str, object] = {
+            "source": "OPENEMS_FDTD",
+            "mode": "multi_mesh_study",
+            "status": status,
+            "real_runs_this_call": real_runs,
+            "center_frequency_hz": center_hz,
+            "target_s11_db": float(target_s11_db),
+            "source_project_dir": str(root),
+            "study_dir": str(study_root),
+            "geometry_invariant": True,
+            "factors": factor_list,
+            "tolerances": tolerances,
+            "assessment_basis": f"finest adjacent step ({labels[-2]} -> {labels[-1]})",
+            "meshes": meshes,
+            "comparisons": comparisons,
+            "failed_checks": failed_checks,
+            "summary": summary,
+        }
+        _write_mesh_reports(study_root, report)
+        return report
+
+    if not 1.0 < refinement_factor <= 3.0:
+        raise ValueError("refinement_factor must be greater than 1 and at most 3")
     if project.mesh_refinement_factor * refinement_factor > 3.0:
         raise ValueError("combined mesh refinement exceeds 3.0")
     baseline_path = root / "results.json"
     baseline = None
+    baseline_exec: dict[str, object] | None = None
     real_runs = 0
     if baseline_path.is_file():
         try:
@@ -868,16 +1368,15 @@ def verify_mesh_convergence(
         else:
             baseline = cached
     if baseline is None:
-        baseline = execute_project(root, timeout_seconds=timeout_seconds)["result"]
+        baseline_exec = execute_project(root, timeout_seconds=timeout_seconds)
+        baseline = baseline_exec["result"]
         real_runs += 1
-    refined = OpenEMSProject.model_validate({
-        **project.model_dump(mode="python"),
-        "mesh_refinement_factor": project.mesh_refinement_factor * refinement_factor,
-    })
+    refined = _project_with_mesh_factor(project, project.mesh_refinement_factor * refinement_factor)
     refined_dir = root / f"mesh_refined_{refinement_factor:.2f}"
     write_project(refined, refined_dir)
     refined_path = refined_dir / "results.json"
     refined_result = None
+    refined_exec: dict[str, object] | None = None
     if refined_path.is_file():
         try:
             cached = json.loads(refined_path.read_text(encoding="utf-8"))
@@ -888,25 +1387,26 @@ def verify_mesh_convergence(
             refined_result = cached
     if refined_result is None:
         try:
-            refined_result = execute_project(refined_dir, timeout_seconds=timeout_seconds)["result"]
+            refined_exec = execute_project(refined_dir, timeout_seconds=timeout_seconds)
+            refined_result = refined_exec["result"]
         except subprocess.TimeoutExpired:
             report = {
                 "source": "OPENEMS_FDTD",
                 "real_runs_this_call": real_runs + 1,
                 "status": "INCONCLUSIVE_TIMEOUT",
-                "center_frequency_hz": (project.frequency_min_hz + project.frequency_max_hz) / 2,
+                "center_frequency_hz": center_hz,
                 "baseline_project_sha256": project.canonical_sha256,
                 "refined_project_sha256": refined.canonical_sha256,
                 "baseline_results": str(baseline_path),
                 "refined_results": None,
                 "timeout_seconds": timeout_seconds,
+                "geometry_invariant": True,
+                "summary": f"Refined mesh timed out after {timeout_seconds}s.",
             }
-            (root / "mesh_convergence.json").write_text(
-                json.dumps(report, indent=2) + "\n", encoding="utf-8"
-            )
+            _write_mesh_reports(root, report)
             return report
         real_runs += 1
-    center_hz = (project.frequency_min_hz + project.frequency_max_hz) / 2
+
     baseline_index = min(range(501), key=lambda i: abs(baseline["frequency_hz"][i] - center_hz))
     refined_index = min(range(501), key=lambda i: abs(refined_result["frequency_hz"][i] - center_hz))
     s11_delta = abs(baseline["s11_db"][baseline_index] - refined_result["s11_db"][refined_index])
@@ -914,11 +1414,29 @@ def verify_mesh_convergence(
         baseline["z_real_ohm"][baseline_index] - refined_result["z_real_ohm"][refined_index],
         baseline["z_imag_ohm"][baseline_index] - refined_result["z_imag_ohm"][refined_index],
     ))
+    base_summary = _summarize_mesh_run(
+        "baseline", project, root, baseline,
+        target_frequency_hz=center_hz, target_s11_db=target_s11_db,
+        solver_metrics=baseline_exec.get("solver_metrics") if baseline_exec else None,
+        wall_time_s=baseline_exec.get("wall_time_s") if baseline_exec else None,
+        reused_existing=baseline_exec is None,
+    )
+    ref_summary = _summarize_mesh_run(
+        "refined", refined, refined_dir, refined_result,
+        target_frequency_hz=center_hz, target_s11_db=target_s11_db,
+        solver_metrics=refined_exec.get("solver_metrics") if refined_exec else None,
+        wall_time_s=refined_exec.get("wall_time_s") if refined_exec else None,
+        reused_existing=refined_exec is None,
+    )
+    pair = _compare_mesh_pair(base_summary, ref_summary, tolerances=tolerances)
+    converged = s11_delta <= s11_tolerance_db and impedance_delta <= impedance_tolerance_ohm
     report = {
         "source": "OPENEMS_FDTD",
+        "mode": "two_mesh_check",
         "real_runs_this_call": real_runs,
-        "status": "CONVERGED" if s11_delta <= s11_tolerance_db and impedance_delta <= impedance_tolerance_ohm else "NOT_CONVERGED",
+        "status": "CONVERGED" if converged else "NOT_CONVERGED",
         "center_frequency_hz": center_hz,
+        "geometry_invariant": True,
         "baseline_project_sha256": project.canonical_sha256,
         "refined_project_sha256": refined.canonical_sha256,
         "baseline_results": str(baseline_path),
@@ -929,10 +1447,17 @@ def verify_mesh_convergence(
         "impedance_delta_ohm": impedance_delta,
         "s11_tolerance_db": s11_tolerance_db,
         "impedance_tolerance_ohm": impedance_tolerance_ohm,
+        "tolerances": tolerances,
+        "meshes": [base_summary, ref_summary],
+        "comparisons": [pair],
+        "failed_checks": pair["failed_checks"],
+        "summary": (
+            f"Two-mesh comparison ({base_summary['mesh_refinement_factor']}x -> "
+            f"{ref_summary['mesh_refinement_factor']}x): dS11@target={s11_delta:.3f} dB, "
+            f"|dZ|={impedance_delta:.3f} ohm, df_res={pair['freq_shift_mhz']:.3f} MHz."
+        ),
     }
-    (root / "mesh_convergence.json").write_text(
-        json.dumps(report, indent=2) + "\n", encoding="utf-8"
-    )
+    _write_mesh_reports(root, report)
     return report
 
 

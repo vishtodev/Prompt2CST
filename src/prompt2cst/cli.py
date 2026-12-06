@@ -186,10 +186,27 @@ def create_parser() -> argparse.ArgumentParser:
     )
     mesh_parser = subparsers.add_parser(
         "openems-verify-mesh",
-        help="Run a finer FDTD mesh and compare S11 and impedance",
+        help="Run a finer or multi-resolution FDTD mesh study and compare RF metrics",
     )
     mesh_parser.add_argument("project_dir")
     mesh_parser.add_argument("--factor", type=float, default=1.5)
+    mesh_parser.add_argument(
+        "--factors",
+        type=float,
+        nargs="+",
+        default=None,
+        help="Optional explicit ascending mesh factors (e.g. 0.75 1.0 1.5)",
+    )
+    mesh_parser.add_argument("--output-dir", default=None)
+    mesh_parser.add_argument("--target-freq", type=float, default=None, help="Target frequency in GHz")
+    mesh_parser.add_argument("--target-s11", type=float, default=-10.0)
+    mesh_parser.add_argument("--freq-tol-mhz", type=float, default=10.0)
+    mesh_parser.add_argument("--s11-tol-db", type=float, default=1.0)
+    mesh_parser.add_argument("--s11-res-tol-db", type=float, default=1.5)
+    mesh_parser.add_argument("--impedance-tol-ohm", type=float, default=10.0)
+    mesh_parser.add_argument("--vswr-tol", type=float, default=0.25)
+    mesh_parser.add_argument("--bw-tol-mhz", type=float, default=10.0)
+    mesh_parser.add_argument("--no-reuse", action="store_true", help="Re-run meshes even if valid results.json exists")
     mesh_parser.add_argument("--timeout", type=int, default=1200)
     domain_parser = subparsers.add_parser(
         "openems-verify-domain",
@@ -418,14 +435,26 @@ def main(args: list[str] | None = None) -> int:
     if parsed.command == "openems-verify-mesh":
         try:
             result = verify_mesh_convergence(
-                parsed.project_dir, refinement_factor=parsed.factor,
+                parsed.project_dir,
+                refinement_factor=parsed.factor,
+                factors=parsed.factors,
+                output_dir=parsed.output_dir,
+                target_frequency_hz=(parsed.target_freq * 1e9 if parsed.target_freq is not None else None),
+                target_s11_db=parsed.target_s11,
                 timeout_seconds=parsed.timeout,
+                s11_tolerance_db=parsed.s11_tol_db,
+                s11_res_tolerance_db=parsed.s11_res_tol_db,
+                freq_tolerance_mhz=parsed.freq_tol_mhz,
+                impedance_tolerance_ohm=parsed.impedance_tol_ohm,
+                vswr_tolerance=parsed.vswr_tol,
+                bandwidth_tolerance_mhz=parsed.bw_tol_mhz,
+                reuse_existing=not parsed.no_reuse,
             )
         except (FileNotFoundError, RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
             print(f"openEMS mesh check stopped: {exc}", file=sys.stderr)
             return 1
         print(json.dumps(result, indent=2))
-        return 0
+        return 1 if result.get("status") == "FAILED" else 0
 
     if parsed.command == "openems-verify-domain":
         try:
