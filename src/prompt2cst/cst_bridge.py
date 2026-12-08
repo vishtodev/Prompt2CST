@@ -1184,6 +1184,46 @@ def _export_fingerprint(path: Path) -> tuple[int, int, str]:
     return stat.st_mtime_ns, stat.st_size, hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+_LOG_PATTERNS = {
+    "mesh_cells": re.compile(r"Number of mesh cells:\s*([\d,]+)"),
+    "total_solver_time_s": re.compile(r"Total solver time:\s*([\d.]+)\s*s"),
+    "time_steps": re.compile(r"Simulated number of time steps:\s*(\d+)"),
+    "max_time_steps": re.compile(r"Maximum number of time steps:\s*(\d+)"),
+    "accuracy_limit_db": re.compile(r"Steady state accuracy limit:\s*(-?[\d.]+)\s*dB"),
+}
+
+
+def read_cst_solver_log(project_path: str | Path) -> dict[str, object]:
+    """Read mesh and solver statistics from CST's ``<project>/Result/Model.log``.
+
+    Read-only.  Values come from the last solver run recorded in the log.  When
+    the log is missing or lacks a field, the field is ``None`` and the reason is
+    given, never estimated.
+    """
+    project = Path(project_path)
+    log_path = project.with_suffix("") / "Result" / "Model.log"
+    result: dict[str, object] = {"log_path": str(log_path), "available": False}
+    if not log_path.is_file():
+        result["unavailable_reason"] = "CST solver log not found"
+        return result
+    text = log_path.read_text(encoding="utf-8", errors="ignore")
+    result["available"] = True
+    for key, pattern in _LOG_PATTERNS.items():
+        matches = pattern.findall(text)
+        if not matches:
+            result[key] = None
+            continue
+        raw = matches[-1].replace(",", "")
+        result[key] = float(raw) if key in {"total_solver_time_s", "accuracy_limit_db"} else int(raw)
+    if "Steady state energy criterion met" in text:
+        result["steady_state_reached"] = True
+    elif result.get("time_steps") is not None:
+        result["steady_state_reached"] = False
+    else:
+        result["steady_state_reached"] = None
+    return result
+
+
 class CSTExportError(ValueError):
     """Raised for malformed, non-finite or unsupported CST result exports."""
 

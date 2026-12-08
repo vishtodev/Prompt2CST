@@ -40,7 +40,7 @@ _SUPPORTED = {
     "solver.frequency_domain": ("frequency_min", "frequency_max"),
     "monitor.farfield": ("frequency",),
     "monitor.surface_current": ("frequency",),
-    "mesh.global": ("lines_per_wavelength",),
+    "mesh.global": ("lines_per_wavelength", "cells_per_max_box_edge"),
     "sweep.parameter": ("parameter",),
     "optimization.goal": ("goal_type",),
 }

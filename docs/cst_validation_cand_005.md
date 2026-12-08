@@ -66,6 +66,13 @@ openEMS's 2.433585–2.472295 GHz (38.71 MHz).
   different meshes (CST FIT hexahedral, openEMS FDTD).
 - No far-field, gain or efficiency was computed. No hardware was measured.
 
+## Follow-up
+
+A CST mesh-convergence study (8 December 2026) is recorded in
+[cst_mesh_convergence_cand_005.md](cst_mesh_convergence_cand_005.md). At 96,624
+cells CST resonates at 2.43950 GHz, halving the offset to openEMS to −13.4 MHz.
+The run above is unchanged.
+
 ## Next steps
 
 1. Run a CST mesh-convergence study (for example, increasing lines per

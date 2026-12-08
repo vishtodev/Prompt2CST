@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__
-from .cst_bridge import LEARNING_EDITION_LIMITATIONS, default_output_dir
+from .cst_bridge import LEARNING_EDITION_LIMITATIONS, default_output_dir, read_cst_solver_log
 from .openems_backend import OpenEMSProject
 from .probe_fed_patch import (
     TOPOLOGY,
@@ -99,6 +99,7 @@ def build_probe_patch_design(
     sweep_start_ghz: float = 2.2,
     sweep_stop_ghz: float = 2.7,
     solver_type: str = "time_domain",
+    mesh: Any = None,
 ):
     project = load_frozen_openems_plan(plan_path, expected_sha256)
     inputs = probe_fed_patch_inputs_from_openems_project(
@@ -109,6 +110,7 @@ def build_probe_patch_design(
         project_name,
         source_reference=f"openems_plan_sha256:{expected_sha256}",
         solver_type=solver_type,
+        mesh=mesh,
     )
 
 
@@ -158,6 +160,7 @@ def prepare_probe_patch_plan(
     sweep_start_ghz: float = 2.2,
     sweep_stop_ghz: float = 2.7,
     solver_type: str = "time_domain",
+    mesh: Any = None,
 ) -> dict[str, Any]:
     """Store an immutable, approval-gated preview plan. Performs no CST access."""
     design = build_probe_patch_design(
@@ -167,6 +170,7 @@ def prepare_probe_patch_plan(
         sweep_start_ghz=sweep_start_ghz,
         sweep_stop_ghz=sweep_stop_ghz,
         solver_type=solver_type,
+        mesh=mesh,
     )
     preview = plan_service.preview_design_plan(design)
     preview["source_plan"] = str(Path(plan_path).resolve())
@@ -405,6 +409,7 @@ def run_probe_patch_validation(
         "excitations": [e.model_dump(mode="json") for e in design.excitations],
         "parameters": {k: v.model_dump(mode="json") for k, v in design.parameters.items()},
         "materials": [m.model_dump(mode="json") for m in design.materials],
+        "mesh": design.mesh.model_dump(mode="json") if design.mesh else None,
         "modelling_notes": list(design.warnings),
     }
     _write_json(out / "simulation_config.json", summary["simulation_config"])
@@ -438,6 +443,8 @@ def run_probe_patch_validation(
         stages["solver"] = {"status": "failed", "solver_type": solver_type, "error": _error(exc)}
         return finish()
     stages["solver"] = dict(solver)
+    # CST's own solver log (new project per run) gives the mesh actually used.
+    stages["solver"]["solver_log"] = read_cst_solver_log(project_path)
     if solver.get("status") != "completed":
         stages["solver"].update(
             status="failed",

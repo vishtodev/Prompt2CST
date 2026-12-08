@@ -35,6 +35,7 @@ from .design_ir import (
     Excitation,
     Material,
     MaterialKind,
+    MeshConfiguration,
     Parameter,
     ProjectMetadata,
     SolverConfiguration,
@@ -133,6 +134,7 @@ def probe_fed_patch_to_design_ir(
     *,
     source_reference: str = "",
     solver_type: str = "time_domain",
+    mesh: MeshConfiguration | None = None,
 ) -> DesignIR:
     """Build validated-schema DesignIR for a probe-fed rectangular patch.
 
@@ -245,6 +247,7 @@ def probe_fed_patch_to_design_ir(
                 source_reference=source_reference or "ProbeFedPatchInputs",
             )
         ],
+        mesh=mesh,
         warnings=[*OPENEMS_EQUIVALENCE_NOTES, MESH_NOTES[solver_type]],
     )
 

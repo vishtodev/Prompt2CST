@@ -307,6 +307,35 @@ def create_parser() -> argparse.ArgumentParser:
         help="Pin the CST COM ProgID (default: resolved from the registry)",
     )
 
+    mesh_plan_parser = subparsers.add_parser(
+        "cst-mesh-study-plan",
+        help="Plan an approval-gated CST mesh-convergence study of the frozen cand_005 patch (no CST access)",
+    )
+    mesh_plan_parser.add_argument(
+        "--openems-plan", default="outputs/agent_patch_openems/candidates/cand_005/openems_plan.json",
+    )
+    mesh_plan_parser.add_argument("--expected-sha256", default=CAND_005_CANONICAL_SHA256)
+    mesh_plan_parser.add_argument(
+        "--study-dir", default=None,
+        help="New study folder (default: outputs/cst_mesh_convergence_cand_005_<UTC timestamp>)",
+    )
+
+    mesh_run_parser = subparsers.add_parser(
+        "cst-mesh-study-run",
+        help="Run every planned mesh level in CST through the approval-gated workflow",
+    )
+    mesh_run_parser.add_argument("--study-dir", required=True)
+    mesh_run_parser.add_argument("--manifest-sha256", required=True)
+    mesh_run_parser.add_argument("--approve", action="store_true",
+                                 help="Explicit human approval to write CST projects and run every level")
+    mesh_run_parser.add_argument("--approved-by", default="prompt2cst_cli")
+
+    mesh_report_parser = subparsers.add_parser(
+        "cst-mesh-study-report",
+        help="Re-render a finished mesh study's analysis and report from saved results (no CST access)",
+    )
+    mesh_report_parser.add_argument("--study-dir", required=True)
+
     pifa_sweep_parser = subparsers.add_parser(
         "cst-pifa-impedance-optimize",
         help="Run or resume the CST-only feed-offset impedance sweep",
@@ -726,6 +755,53 @@ def main(args: list[str] | None = None) -> int:
         else:
             print(summary["stages"]["output_dir"]["error"], file=sys.stderr)
         return 0 if summary["status"] in {"completed", "project_created_not_solved"} else 1
+
+    if parsed.command == "cst-mesh-study-plan":
+        from .cst_mesh_study import plan_mesh_study
+
+        try:
+            planned = plan_mesh_study(parsed.openems_plan, parsed.expected_sha256, study_dir=parsed.study_dir)
+        except (OSError, ValueError, ValidationSetupError) as exc:
+            print(f"Cannot plan CST mesh study: {type(exc).__name__}: {exc}", file=sys.stderr)
+            return 1
+        print(json.dumps({
+            "study_dir": planned["study_dir"],
+            "manifest_sha256": planned["manifest_sha256"],
+            "tolerances": planned["manifest"]["tolerances"],
+            "levels": [{k: lvl[k] for k in ("name", "lines_per_wavelength", "cells_per_max_box_edge",
+                                            "plan_id", "approval_hash")}
+                       for lvl in planned["manifest"]["levels"]],
+        }, indent=2))
+        return 0
+
+    if parsed.command == "cst-mesh-study-run":
+        from .cst_mesh_study import run_mesh_study
+
+        result = run_mesh_study(parsed.study_dir, parsed.manifest_sha256,
+                                approved=parsed.approve, approved_by=parsed.approved_by)
+        analysis = result.get("analysis", {})
+        print(json.dumps({
+            "status": result.get("status"),
+            "verdict": analysis.get("verdict"),
+            "reasons": analysis.get("reasons"),
+            "levels": [{k: lvl.get(k) for k in ("name", "status", "mesh_cells", "resonance_ghz")}
+                       for lvl in result.get("levels", [])],
+            "study_dir": result.get("study_dir"),
+        }, indent=2, default=str))
+        return 0 if result.get("status") in {"completed", "incomplete"} else 1
+
+    if parsed.command == "cst-mesh-study-report":
+        from .cst_mesh_study import reanalyze_study
+
+        try:
+            result = reanalyze_study(parsed.study_dir)
+        except (OSError, ValueError, KeyError) as exc:
+            print(f"Cannot re-render mesh study: {type(exc).__name__}: {exc}", file=sys.stderr)
+            return 1
+        analysis = result["analysis"]
+        print(json.dumps({"verdict": analysis["verdict"], "reasons": analysis["reasons"],
+                          "qualifications": analysis.get("qualifications", [])}, indent=2))
+        return 0
 
     if parsed.command == "cst-pifa-impedance-link":
         bridge = CSTBridge(output_dir=parsed.output_dir)

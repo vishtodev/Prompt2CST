@@ -34,3 +34,6 @@ openems_project/
 
 # Mock output written to the working directory by tests/test_macros.py; not CST evidence.
 /pifa_impedance_link.json
+
+# Real CST logs used as regression fixtures.
+!tests/fixtures/**/*.log

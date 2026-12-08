@@ -390,6 +390,16 @@ def validate_design(design: DesignIR) -> ValidationReport:
             )
         )
 
+    if design.mesh and design.solver and design.solver.type != "time_domain":
+        findings.append(
+            _error(
+                "mesh",
+                "mesh.solver_mismatch",
+                "Global mesh settings compile to CST hexahedral settings, which apply "
+                "only to the time-domain solver.",
+            )
+        )
+
     estimated_mesh = design.mesh.estimated_cells if design.mesh else None
     max_mesh = int(os.getenv("PROMPT2CST_MAX_ESTIMATED_MESH_CELLS", "100000"))
     if estimated_mesh and estimated_mesh > max_mesh:

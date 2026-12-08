@@ -225,7 +225,15 @@ class SolverConfiguration(StrictModel):
 
 
 class MeshConfiguration(StrictModel):
+    """Global CST hexahedral mesh density (time-domain solver).
+
+    ``lines_per_wavelength`` sets CST "cells per wavelength" near and far from
+    the model; ``cells_per_max_box_edge`` (optional) sets "cells per max model
+    box edge" near the model.  ``None`` keeps the CST default for that knob.
+    """
+
     lines_per_wavelength: float = Field(default=20, ge=4, le=100)
+    cells_per_max_box_edge: float | None = Field(default=None, ge=1, le=200)
     estimated_cells: int | None = Field(default=None, ge=1)
     local_refinements: list[dict[str, Any]] = Field(default_factory=list, max_length=64)
 

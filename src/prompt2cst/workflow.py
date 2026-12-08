@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import tempfile
+import time
 import uuid
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -9,6 +10,25 @@ from pathlib import Path
 from pydantic import BaseModel, ConfigDict, Field
 
 from .cst_bridge import default_output_dir
+
+
+def replace_with_retry(temp: Path, target: Path, attempts: int = 20, delay_s: float = 0.05) -> None:
+    """Atomically move ``temp`` onto ``target``, retrying transient Windows locks.
+
+    Sync clients such as OneDrive and antivirus scanners briefly hold newly
+    written files, which makes ``os.replace`` fail with ``PermissionError``.
+    The replace is retried for about a second; if it still fails, the
+    temporary file is removed and the original error is raised.
+    """
+    for attempt in range(attempts):
+        try:
+            temp.replace(target)
+            return
+        except PermissionError:
+            if attempt == attempts - 1:
+                temp.unlink(missing_ok=True)
+                raise
+            time.sleep(delay_s * (attempt + 1))
 
 
 class WorkflowState(StrEnum):
@@ -128,7 +148,7 @@ class WorkflowStore:
         ) as handle:
             handle.write(record.model_dump_json(indent=2))
             temp = Path(handle.name)
-        temp.replace(target)
+        replace_with_retry(temp, target)
 
     def _path(self, workflow_id: str) -> Path:
         if not workflow_id.isalnum():

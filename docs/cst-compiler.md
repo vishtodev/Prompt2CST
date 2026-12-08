@@ -204,6 +204,73 @@ keeps it in step with the compiler's `ChangeSolverType` selection.
 installation; runs that use it carry a warning. There is no fallback to another
 solver.
 
+### Global mesh settings
+
+`MeshConfiguration` compiles to a CST `MeshSettings` block for the hexahedral
+(time-domain) mesh:
+
+```text
+With MeshSettings
+    .SetMeshType "Hex"
+    .Set "StepsPerWaveNear", "<lines_per_wavelength>"
+    .Set "StepsPerWaveFar", "<lines_per_wavelength>"
+    .Set "StepsPerBoxNear", "<cells_per_max_box_edge>"   (only when set)
+End With
+```
+
+This replaces the legacy `With Mesh .LinesPerWavelength` call, which had never
+run live. The `MeshSettings` object and its `.SetMeshType`/`.Set` pattern are
+documented in the installed CST 2026 help; the hexahedral key names are not,
+so every run confirms them from the mesh-cell count CST writes to
+`<project>/Result/Model.log` (`cst_bridge.read_cst_solver_log`). Validation
+rejects global mesh settings with the frequency-domain solver
+(`mesh.solver_mismatch`), because they apply only to the hexahedral mesh.
+
+### CST mesh-convergence study (`prompt2cst.cst_mesh_study`)
+
+```powershell
+.\.venv\Scripts\python.exe -m prompt2cst.cli cst-mesh-study-plan
+.\.venv\Scripts\python.exe -m prompt2cst.cli cst-mesh-study-run --study-dir <dir> --manifest-sha256 <sha> --approve
+```
+
+- `cst-mesh-study-plan` never connects to CST. It creates a new, uniquely
+  named folder `outputs/cst_mesh_convergence_cand_005_<UTC timestamp>/`
+  (an existing folder is refused) with one PlanService plan per mesh level and
+  a `manifest.json`. It refuses any folder overlapping cand_005, its source
+  plan, or the original `outputs/cst_validation_cand_005` run.
+- Every level uses the same cand_005 DesignIR except `mesh` and the project
+  name. The planner hashes each DesignIR with those two fields removed and
+  refuses to continue unless all hashes are identical.
+- Levels (cells per wavelength / cells per max box edge): 10/13, 13/17,
+  16/21, 19/25, 22/29. The default-mesh cand_005 run used 19,584 cells, so
+  even cubic growth keeps the finest level below the Learning Edition's
+  100,000-cell limit. The actual counts come from CST.
+- Tolerances, fixed in the manifest before any run, compare consecutive
+  levels: resonance 5 MHz; S11 at resonance 0.5 dB; S11 at 2.45 GHz 1.0 dB;
+  Re and Im Zin at resonance 2 Ω each; sampled −10 dB band around resonance
+  3 MHz (diagnostic only).
+- `cst-mesh-study-run` needs `--approve` and the manifest's SHA-256. Each level
+  then runs through `run_probe_patch_validation`, so PlanService's own hash
+  check and single-use approval still apply. Levels run in their own CST
+  project and folder. The first failing level stops the study, and later levels
+  are recorded as `not_attempted`. Existing level folders are never
+  overwritten.
+- Verdicts: `converged` needs at least three completed levels, CST cell
+  counts that increase strictly, steady state reached at every level, and the
+  finest adjacent pair within every required tolerance. Otherwise the verdict is
+  `not_converged`, `insufficient_levels`, `mesh_not_applied` (counts did not
+  change) or `mesh_not_verified` (counts missing).
+- Outputs: `study_summary.json`, `mesh_convergence_report.md`, PNG plots, and
+  each level's validation files, raw ASCII/Touchstone exports and CST project.
+- A converged CST mesh does not establish CST/openEMS agreement. The
+  modelling differences listed above still have to be assessed.
+- `cst-mesh-study-report --study-dir <dir>` re-renders the analysis and report
+  from a finished study's saved files without contacting CST. It adds
+  diagnostics (parabolic-vertex resonance, persistent-drift warnings,
+  closeness to the cell limit) that never change the pre-registered verdict.
+- The first study (8 December 2026) is recorded in
+  [cst_mesh_convergence_cand_005.md](cst_mesh_convergence_cand_005.md).
+
 ### Open risks before live validation
 
 The first completed CST run of cand_005 (8 December 2026, time domain, Learning

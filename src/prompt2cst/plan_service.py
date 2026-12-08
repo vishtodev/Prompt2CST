@@ -27,7 +27,7 @@ from .validation import (
     ValidationReport,
     validate_design,
 )
-from .workflow import WorkflowState, WorkflowStore
+from .workflow import WorkflowState, WorkflowStore, replace_with_retry
 
 
 class StoredPlan(BaseModel):
@@ -471,7 +471,7 @@ class PlanService:
         ) as handle:
             handle.write(content)
             temporary = Path(handle.name)
-        temporary.replace(target)
+        replace_with_retry(temporary, target)
 
 
 def _hash(content: dict[str, Any]) -> str:
