@@ -4,6 +4,15 @@ All notable Prompt2CST changes are documented here.
 
 ## Unreleased
 
+- 2026-12-08: Refocused the repository on the CST antenna-design model.
+  Added the training-record schema v1, physics normalizer and `dataset-export`,
+  the approval-gated CST mesh-convergence study, and the first CST run of the
+  frozen cand_005 patch. Rewrote the README and roadmap; added
+  `docs/data-preparation.md`. Removed older study documents that no longer
+  match the goal (OVERNIGHT_COMPLETION_REPORT.md, validation_matrix.md,
+  DEMO_PROMPTS.md, the PIFA pilot docs and the earlier agent/swarm docs); they
+  remain in Git history.
+
 - Bounded staged differential-evolution candidate evaluations on both SciPy
   and no-SciPy fallback paths. A fresh Windows CI run exposed the unbounded
   fallback; the optimizer now stops at its configured per-stage budget, and
@@ -18,7 +27,8 @@ All notable Prompt2CST changes are documented here.
 - A separate fresh 915 MHz one-prompt PIFA run also automatically found a
   matched candidate and passed the -10 dB S11, adjacent-mesh and enlarged
   air-domain port checks in five real openEMS solves. Both bands are recorded
-  in `docs/pifa-one-prompt-acceptance.md`; far-field and hardware gates remain.
+  in `docs/pifa-one-prompt-acceptance.md` (removed 2026-12-08; see Git history); far-field and
+  hardware gates remain.
 
 - The desktop result view now surfaces domain convergence, the scoped port
   verdict and the exact geometry/BOM proposal path alongside S11; the CLI

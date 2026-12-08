@@ -9,8 +9,8 @@ Prompt2CST integrates with two external electromagnetic solvers while keeping co
   - Stale-result hygiene: unlinks stale `results.json` prior to solver execution (`0429b48`) so failed runs never return cached outputs.
   - S11 sweep extraction, resonant frequency detection, complex `Zin`, and `-10 dB` bandwidth calculation (`sampled_s11_band`).
   - CLI utilities: `openems-build-pifa`, `openems-run`, `openems-search-pifa`, `openems-verify-mesh`, and `openems-verify-domain`.
-- **Empirical Pilot Record**:
-  - Prior real openEMS 868 MHz PIFA pilot runs are documented verbatim in [openems-pifa-868-pilot.md](openems-pifa-868-pilot.md).
+- **Baseline**:
+  - The frozen probe-fed patch baseline `cand_005` is documented in [validated_baseline_cand_005.md](validated_baseline_cand_005.md).
 - **Host Requirement**:
   - Requires `openEMS` and `CSXCAD` Python bindings installed on the execution host (`prompt2cst doctor` checks availability).
 
@@ -29,4 +29,5 @@ Prompt2CST integrates with two external electromagnetic solvers while keeping co
 *(No synthetic CST or fabricated S11 plots are bundled in this repository. Genuine CST / openEMS convergence charts and return-loss plots from future live solver verification runs will be linked in this section with raw metadata and project provenance.)*
 
 - Recorded GUI workspace view: [screenshots/prompt2cst-workspace.png](screenshots/prompt2cst-workspace.png)
-- Recorded 868 MHz PIFA openEMS pilot notes: [openems-pifa-868-pilot.md](openems-pifa-868-pilot.md)
+- First CST run of cand_005: [cst_validation_cand_005.md](cst_validation_cand_005.md)
+- CST mesh-convergence study: [cst_mesh_convergence_cand_005.md](cst_mesh_convergence_cand_005.md)
