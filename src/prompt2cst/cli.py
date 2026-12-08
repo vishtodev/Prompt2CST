@@ -336,6 +336,15 @@ def create_parser() -> argparse.ArgumentParser:
     )
     mesh_report_parser.add_argument("--study-dir", required=True)
 
+    dataset_export_parser = subparsers.add_parser(
+        "dataset-export",
+        help="Export existing CST probe-patch runs as versioned v1 training records (JSONL; read-only, no CST)",
+    )
+    dataset_export_parser.add_argument("--source", default="outputs", help="Folder searched for CST run records")
+    dataset_export_parser.add_argument("--out-dir", default="outputs/datasets")
+    dataset_export_parser.add_argument("--name", default=None,
+                                       help="New export folder name (default: cst_patch_v1_<UTC timestamp>)")
+
     pifa_sweep_parser = subparsers.add_parser(
         "cst-pifa-impedance-optimize",
         help="Run or resume the CST-only feed-offset impedance sweep",
@@ -801,6 +810,17 @@ def main(args: list[str] | None = None) -> int:
         analysis = result["analysis"]
         print(json.dumps({"verdict": analysis["verdict"], "reasons": analysis["reasons"],
                           "qualifications": analysis.get("qualifications", [])}, indent=2))
+        return 0
+
+    if parsed.command == "dataset-export":
+        from .learning.convert import export_dataset
+
+        try:
+            summary = export_dataset(parsed.source, parsed.out_dir, parsed.name)
+        except (OSError, ValueError, ValidationSetupError) as exc:
+            print(f"Cannot export dataset: {type(exc).__name__}: {exc}", file=sys.stderr)
+            return 1
+        print(json.dumps(summary, indent=2))
         return 0
 
     if parsed.command == "cst-pifa-impedance-link":
