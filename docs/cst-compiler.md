@@ -206,6 +206,10 @@ solver.
 
 ### Open risks before live validation
 
+The first completed CST run of cand_005 (8 December 2026, time domain, Learning
+Edition) is recorded in [cst_validation_cand_005.md](cst_validation_cand_005.md).
+It reports raw differences from the openEMS baseline, not agreement.
+
 None of the following has been established yet. Each must be resolved, or
 explicitly accepted, before CST results are used as evidence:
 
@@ -216,7 +220,8 @@ explicitly accepted, before CST results are used as evidence:
 - **Real export formats.** Partly retired. The ASCII and Touchstone exports
   written by CST 2026 Learning Edition for the preflight dipole parse cleanly and
   agree to within 1e-4 dB. An excerpt is pinned as a regression fixture in
-  `tests/fixtures/cst2026_le_export/`. A patch export has not been parsed yet.
+  `tests/fixtures/cst2026_le_export/`. The cand_005 patch export from the
+  first live run (8 December 2026) also parsed cleanly.
 - **Learning Edition mesh cap.** The Learning Edition allows at most 100,000
   hexahedral cells. The cand_005 plan declares no mesh estimate, so an oversized
   mesh would appear as a recorded solver-stage failure, not a validation block.
