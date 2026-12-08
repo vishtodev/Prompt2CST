@@ -32,6 +32,14 @@ from .autonomous import load_spec, project_status, run_design
 from .capabilities import capability_browser
 from .cost_guard import CostGuard
 from .cst_bridge import CSTBridge
+from .cst_validation import (
+    CAND_005_CANONICAL_SHA256,
+    ValidationSetupError,
+    ensure_safe_output_dir,
+    prepare_probe_patch_plan,
+    run_cst_preflight,
+    run_probe_patch_validation,
+)
 from .datasets import FacultyDataset
 from .evidence import EvidenceDatabase
 from .openems_backend import (
@@ -49,6 +57,7 @@ from .optimizer.runner import MockCSTRunner, RealCSTRunner
 from .optimizer.schema import OptimizationGoalConfig, ParameterBound
 from .orchestrator import ChiefOrchestrator
 from .papers import PaperIngestionEngine
+from .plan_service import PlanService
 from .reports import generate_optimization_report, save_report
 from .readiness import format_readiness, readiness_report
 from .wearable import WearableAntennaEvaluator
@@ -244,6 +253,59 @@ def create_parser() -> argparse.ArgumentParser:
     impedance_link_parser.add_argument("--feed-offset-a-mm", type=float, default=0.5)
     impedance_link_parser.add_argument("--feed-offset-b-mm", type=float, default=3.0)
     impedance_link_parser.add_argument("--output-dir", default="outputs")
+
+    preflight_parser = subparsers.add_parser(
+        "cst-preflight",
+        help="Check CST COM connection, project create/save and optionally a minimal solve",
+    )
+    preflight_parser.add_argument("--output-dir", default="outputs/cst_preflight")
+    preflight_parser.add_argument(
+        "--progid", default=None,
+        help="Pin the CST COM ProgID (default: resolved from the registry)",
+    )
+    preflight_parser.add_argument(
+        "--solver-test", action="store_true",
+        help="Also build and solve the proven transient-solver dipole (checks solver licence)",
+    )
+
+    probe_plan_parser = subparsers.add_parser(
+        "cst-probe-patch-plan",
+        help="Build an approval-gated CST plan for the probe-fed patch from a frozen openEMS plan (no CST writes)",
+    )
+    probe_plan_parser.add_argument(
+        "--openems-plan", default="outputs/agent_patch_openems/candidates/cand_005/openems_plan.json",
+        help="Frozen openEMS plan (read-only)",
+    )
+    probe_plan_parser.add_argument(
+        "--expected-sha256", default=CAND_005_CANONICAL_SHA256,
+        help="Required canonical SHA-256 of the openEMS plan",
+    )
+    probe_plan_parser.add_argument("--output-dir", default="outputs/cst_validation_cand_005")
+    probe_plan_parser.add_argument("--project-name", default="cst_validation_cand_005")
+    probe_plan_parser.add_argument("--sweep-start-ghz", type=float, default=2.2)
+    probe_plan_parser.add_argument("--sweep-stop-ghz", type=float, default=2.7)
+    probe_plan_parser.add_argument(
+        "--solver", choices=("time_domain", "frequency_domain"), default="time_domain",
+        help="CST solver (time_domain is live-verified on CST 2026; frequency_domain is not)",
+    )
+
+    probe_run_parser = subparsers.add_parser(
+        "cst-probe-patch-run",
+        help="Execute an approved probe-fed patch plan in CST, solve, extract S11 and compare with openEMS",
+    )
+    probe_run_parser.add_argument("--plan-id", required=True)
+    probe_run_parser.add_argument("--approval-hash", required=True)
+    probe_run_parser.add_argument(
+        "--approve", action="store_true",
+        help="Explicit human approval to write the CST project and run the solver",
+    )
+    probe_run_parser.add_argument("--approved-by", default="prompt2cst_cli")
+    probe_run_parser.add_argument("--output-dir", default="outputs/cst_validation_cand_005")
+    probe_run_parser.add_argument("--no-solve", action="store_true", help="Create the CST project but do not solve")
+    probe_run_parser.add_argument(
+        "--progid", default=None,
+        help="Pin the CST COM ProgID (default: resolved from the registry)",
+    )
 
     pifa_sweep_parser = subparsers.add_parser(
         "cst-pifa-impedance-optimize",
@@ -606,6 +668,64 @@ def main(args: list[str] | None = None) -> int:
             return 1
         print(json.dumps(evidence, indent=2))
         return 0 if evidence["response_changed"] else 2
+
+    if parsed.command == "cst-preflight":
+        try:
+            out_dir = ensure_safe_output_dir(parsed.output_dir)
+        except ValidationSetupError as exc:
+            print(f"Cannot run CST preflight: {exc}", file=sys.stderr)
+            return 1
+        report = run_cst_preflight(
+            CSTBridge(progid=parsed.progid, output_dir=out_dir), solver_test=parsed.solver_test
+        )
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / "preflight_report.json").write_text(json.dumps(report, indent=2, default=str), encoding="utf-8")
+        print(json.dumps(report, indent=2, default=str))
+        return 0 if report["status"].startswith("completed") else 1
+
+    if parsed.command == "cst-probe-patch-plan":
+        try:
+            out_dir = ensure_safe_output_dir(parsed.output_dir, [parsed.openems_plan])
+            preview = prepare_probe_patch_plan(
+                PlanService(root=out_dir / ".prompt2cst-state"),
+                parsed.openems_plan,
+                parsed.expected_sha256,
+                project_name=parsed.project_name,
+                sweep_start_ghz=parsed.sweep_start_ghz,
+                sweep_stop_ghz=parsed.sweep_stop_ghz,
+                solver_type=parsed.solver,
+            )
+        except (OSError, ValueError, ValidationSetupError) as exc:
+            print(f"Cannot prepare CST probe-patch plan: {type(exc).__name__}: {exc}", file=sys.stderr)
+            return 1
+        print(preview["human_preview"])
+        print(json.dumps({k: preview[k] for k in (
+            "plan_id", "approval_hash", "approval_allowed", "write_performed",
+            "source_plan", "source_plan_sha256",
+        )}, indent=2))
+        return 0 if preview["approval_allowed"] else 1
+
+    if parsed.command == "cst-probe-patch-run":
+        out_dir = Path(parsed.output_dir).resolve()
+        bridge = CSTBridge(progid=parsed.progid, output_dir=out_dir)
+        summary = run_probe_patch_validation(
+            PlanService(root=out_dir / ".prompt2cst-state", bridge_factory=lambda: bridge),
+            bridge,
+            plan_id=parsed.plan_id,
+            approval_hash=parsed.approval_hash,
+            approved=parsed.approve,
+            output_dir=out_dir,
+            approved_by=parsed.approved_by,
+            solve=not parsed.no_solve,
+        )
+        print(json.dumps({k: summary.get(k) for k in (
+            "status", "evidence_kind", "project_path", "output_dir",
+        )}, indent=2))
+        if summary["status"] != "unsafe_output_dir":
+            print(f"Report: {out_dir / 'validation_report.md'}")
+        else:
+            print(summary["stages"]["output_dir"]["error"], file=sys.stderr)
+        return 0 if summary["status"] in {"completed", "project_created_not_solved"} else 1
 
     if parsed.command == "cst-pifa-impedance-link":
         bridge = CSTBridge(output_dir=parsed.output_dir)

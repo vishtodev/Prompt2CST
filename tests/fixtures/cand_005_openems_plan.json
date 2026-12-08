@@ -1,0 +1,130 @@
+{
+  "assumptions": [
+    "probe-fed rectangular microstrip patch antenna",
+    "patch length=28.178 mm, width=37.234 mm, substrate height=1.600 mm",
+    "substrate er=4.3, tan_d=0.02",
+    "vertical 50-ohm lumped feed offset=8.669 mm from radiating edge",
+    "quarter-wave PML_8 airbox boundary around ground and substrate"
+  ],
+  "boundary": [
+    "PML_8",
+    "PML_8",
+    "PML_8",
+    "PML_8",
+    "PML_8",
+    "PML_8"
+  ],
+  "family": "patch",
+  "frequency_max_hz": 2511250000.0,
+  "frequency_min_hz": 2388750000.0,
+  "materials": [
+    {
+      "epsilon_r": 1.0,
+      "kind": "metal",
+      "loss_tangent": 0.0,
+      "name": "pec"
+    },
+    {
+      "epsilon_r": 4.3,
+      "kind": "dielectric",
+      "loss_tangent": 0.02,
+      "name": "substrate"
+    }
+  ],
+  "mesh_max_mm": 2.420893957280163,
+  "mesh_refinement_factor": 1.0,
+  "nf2ff": false,
+  "port": {
+    "direction": "z",
+    "kind": "lumped",
+    "mode_name": null,
+    "number": 1,
+    "resistance_ohm": 50.0,
+    "start": [
+      -5.420350000000001,
+      0.0,
+      0.0
+    ],
+    "stop": [
+      -5.420350000000001,
+      0.0,
+      1.6
+    ],
+    "waveguide_a_mm": null,
+    "waveguide_b_mm": null
+  },
+  "primitives": [
+    {
+      "kind": "box",
+      "material": "pec",
+      "name": "ground",
+      "points": null,
+      "priority": 10,
+      "radius_mm": null,
+      "start": [
+        -20.08905,
+        -24.617,
+        0.0
+      ],
+      "stop": [
+        20.08905,
+        24.617,
+        0.0
+      ]
+    },
+    {
+      "kind": "box",
+      "material": "substrate",
+      "name": "substrate",
+      "points": null,
+      "priority": 1,
+      "radius_mm": null,
+      "start": [
+        -20.08905,
+        -24.617,
+        0.0
+      ],
+      "stop": [
+        20.08905,
+        24.617,
+        1.6
+      ]
+    },
+    {
+      "kind": "box",
+      "material": "pec",
+      "name": "patch",
+      "points": null,
+      "priority": 10,
+      "radius_mm": null,
+      "start": [
+        -14.08905,
+        -18.617,
+        1.6
+      ],
+      "stop": [
+        14.08905,
+        18.617,
+        1.6
+      ]
+    }
+  ],
+  "schema_version": "openems-plan-1.0",
+  "simulation_box_mm": [
+    102.92900695970695,
+    111.98490695970696,
+    65.95090695970696
+  ],
+  "solver_recipe_version": "openems-fdtd-v4",
+  "source_urls": [
+    "https://docs.openems.de/en/latest/python/openEMS/Tutorials/Simple_Patch_Antenna.html"
+  ],
+  "unit_m": 0.001,
+  "verification_required": [
+    "mesh convergence",
+    "S11 and complex input impedance",
+    "radiation and total efficiency",
+    "realized gain and radiation pattern",
+    "fabrication tolerance sweep"
+  ]
+}

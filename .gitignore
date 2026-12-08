@@ -31,3 +31,6 @@ openems_project/
 *.db
 *.sqlite
 *.sqlite3
+
+# Mock output written to the working directory by tests/test_macros.py; not CST evidence.
+/pifa_impedance_link.json

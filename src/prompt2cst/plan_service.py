@@ -194,6 +194,10 @@ class PlanService:
             "validation": plan.validation,
         }
 
+    def get_design_ir(self, plan_id: str) -> DesignIR:
+        """Return the hash-verified DesignIR stored in an immutable plan."""
+        return DesignIR.model_validate(self._load_plan(plan_id).design_ir)
+
     def record_human_approval(
         self,
         plan_id: str,
@@ -349,6 +353,34 @@ class PlanService:
             self._save_execution(record)
             self.workflows.transition(workflow, WorkflowState.FAILED, str(exc))
             return record.model_dump(mode="json")
+        except Exception as exc:
+            # Failures outside the per-operation loop (e.g. an existing project
+            # file) must not leave the execution and workflow stuck in EXECUTING.
+            # Label by how far execution got, so a partial write is not
+            # reported as a failure before any operation ran.
+            record = self._load_execution(execution_id)
+            record.status = "FAILED"
+            done = len(record.completed_operations)
+            record.failed_operation = (
+                {
+                    "index": 0,
+                    "operation_id": "project_initialization",
+                    "label": "Create new CST project",
+                    "cause_type": type(exc).__name__,
+                }
+                if done == 0
+                else {
+                    "index": done,
+                    "operation_id": "after_completed_operations",
+                    "label": f"Failure after {done} completed operation(s)",
+                    "cause_type": type(exc).__name__,
+                }
+            )
+            record.error = f"{type(exc).__name__}: {exc}"
+            record.updated_at = datetime.now(UTC).isoformat()
+            self._save_execution(record)
+            self.workflows.transition(workflow, WorkflowState.FAILED, record.error[:1000])
+            raise
 
     def get_execution_status(self, execution_id: str) -> dict:
         return self._load_execution(execution_id).model_dump(mode="json")

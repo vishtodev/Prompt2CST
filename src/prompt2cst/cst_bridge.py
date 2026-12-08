@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import json
@@ -33,6 +34,204 @@ from .parametric import ParametricAntennaSpec
 
 DEFAULT_PROGID = "CSTStudio.Application.2026"
 
+# CLSID of the CST 2026 design-environment "Application Class" COM server,
+# read from the per-user registration that CST DESIGN ENVIRONMENT_AMD64.exe
+# writes with its own ``-regserverperuser`` switch.
+CST_APPLICATION_CLSID = "{8EBCF4DB-32F7-4228-9EBD-5D080CB42026}"
+
+# Qt derives the ProgID from the executable name when the design environment
+# registers itself, so a per-user registration (as on the Learning Edition)
+# appears under this name instead of ``CSTStudio.Application.2026``.  It is
+# used only when it resolves to CST_APPLICATION_CLSID.
+FALLBACK_PROGIDS: tuple[str, ...] = ("CST DESIGN ENVIRONMENT_AMD64.Application.2026",)
+
+
+def resolve_cst_progid(trace: list[dict[str, str]] | None = None) -> tuple[str, str]:
+    """Pick the CST COM ProgID to dispatch, reading the registry only.
+
+    Returns ``(progid, source)``.  ``CSTStudio.Application.2026`` wins when
+    registered.  Otherwise a fallback name is used only if its ``CLSID`` key
+    equals ``CST_APPLICATION_CLSID``.  With nothing suitable registered the
+    default is returned so the usual "not registered" error is reported.
+
+    When ``trace`` is given, one entry per candidate is appended recording
+    what was found, so a ``default`` result can be explained afterwards.
+    """
+    log = trace if trace is not None else []
+    if os.name != "nt":
+        log.append({"progid": DEFAULT_PROGID, "outcome": "not_windows"})
+        return DEFAULT_PROGID, "default"
+    import winreg
+
+    try:
+        with winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, DEFAULT_PROGID, 0, winreg.KEY_READ):
+            log.append({"progid": DEFAULT_PROGID, "outcome": "registered"})
+            return DEFAULT_PROGID, "default"
+    except OSError as exc:
+        log.append({"progid": DEFAULT_PROGID, "outcome": "not_visible", "detail": f"{type(exc).__name__}: {exc}"})
+    for candidate in FALLBACK_PROGIDS:
+        try:
+            with winreg.OpenKey(
+                winreg.HKEY_CLASSES_ROOT, candidate + "\\CLSID", 0, winreg.KEY_READ
+            ) as key:
+                clsid = str(winreg.QueryValueEx(key, "")[0])
+        except OSError as exc:
+            log.append({"progid": candidate, "outcome": "not_visible", "detail": f"{type(exc).__name__}: {exc}"})
+            continue
+        if clsid.strip().lower() == CST_APPLICATION_CLSID.lower():
+            log.append({"progid": candidate, "outcome": "selected", "clsid": clsid})
+            return candidate, "registered_fallback"
+        log.append({"progid": candidate, "outcome": "clsid_mismatch", "clsid": clsid})
+    return DEFAULT_PROGID, "default"
+
+
+def per_user_cst_registration() -> str | None:
+    """Return the fallback ProgID registered under ``HKEY_CURRENT_USER``, if any.
+
+    Reads ``HKCU\\Software\\Classes`` directly (not the merged
+    ``HKEY_CLASSES_ROOT`` view), so it still sees a per-user registration
+    that an elevated process cannot.
+    """
+    if os.name != "nt":
+        return None
+    import winreg
+
+    for candidate in FALLBACK_PROGIDS:
+        try:
+            with winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER,
+                "Software\\Classes\\" + candidate + "\\CLSID",
+                0,
+                winreg.KEY_READ,
+            ) as key:
+                clsid = str(winreg.QueryValueEx(key, "")[0])
+        except OSError:
+            continue
+        if clsid.strip().lower() == CST_APPLICATION_CLSID.lower():
+            return candidate
+    return None
+
+
+def is_process_elevated() -> bool | None:
+    """Whether this process runs with an elevated (administrator) token.
+
+    Windows hides per-user COM registrations from elevated processes.  Returns
+    ``None`` when this cannot be determined (including off Windows).
+    """
+    if os.name != "nt":
+        return None
+    import ctypes
+    from ctypes import wintypes
+
+    token = wintypes.HANDLE()
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    advapi32.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
+    advapi32.OpenProcessToken.restype = wintypes.BOOL
+    advapi32.GetTokenInformation.argtypes = [
+        wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)
+    ]
+    advapi32.GetTokenInformation.restype = wintypes.BOOL
+    if not advapi32.OpenProcessToken(kernel32.GetCurrentProcess(), 0x0008, ctypes.byref(token)):
+        return None
+    try:
+        elevation = wintypes.DWORD()
+        size = wintypes.DWORD()
+        if not advapi32.GetTokenInformation(
+            token, 20, ctypes.byref(elevation), ctypes.sizeof(elevation), ctypes.byref(size)
+        ):
+            return None
+        return bool(elevation.value)
+    finally:
+        kernel32.CloseHandle(token)
+
+# DesignIR solver type -> (CST Active3D accessor, live-verified on CST 2026).
+# The compiler's ``ChangeSolverType`` selection and this table must agree; a
+# type missing here is rejected rather than run on a different solver.
+SOLVER_APIS: dict[str, tuple[str, bool]] = {
+    "time_domain": ("Solver", True),
+    "frequency_domain": ("FDSolver", False),
+}
+
+
+# Uninstall-registry roots searched (read-only) to identify the CST edition.
+_UNINSTALL_KEYS = (
+    ("HKEY_LOCAL_MACHINE", r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
+    ("HKEY_LOCAL_MACHINE", r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"),
+    ("HKEY_CURRENT_USER", r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
+)
+_LEARNING_EDITION_MARKERS = ("learning edition", "student edition")
+
+# From CST's installed help (general/student/student_edition_-_limitations.htm)
+# and the absence of a CSTStudio.Application registration in that installer.
+LEARNING_EDITION_LIMITATIONS = (
+    "no CSTStudio.Application COM automation server is registered by the installer",
+    "no editing of history blocks (Prompt2CST writes geometry via AddToHistory)",
+    "no VBA macro editor (Prompt2CST exports S11 via a RunScript macro)",
+    "no command line start and no optimization",
+    "mesh limited to 100 000 hexahedral / 20 000 tetrahedral cells and 500 CAD faces",
+    "project files are not interchangeable with the full edition",
+)
+
+
+def detect_installed_cst_products() -> list[dict[str, str]]:
+    """List installed CST Studio Suite products from the uninstall registry.
+
+    Read-only: keys are opened with ``KEY_READ`` and never created or
+    modified.  Returns an empty list off Windows.
+    """
+    if os.name != "nt":
+        return []
+    import winreg
+
+    products: list[dict[str, str]] = []
+    for hive_name, subkey in _UNINSTALL_KEYS:
+        hive = getattr(winreg, hive_name)
+        try:
+            root = winreg.OpenKey(hive, subkey, 0, winreg.KEY_READ)
+        except OSError:
+            continue
+        with root:
+            index = 0
+            while True:
+                try:
+                    child_name = winreg.EnumKey(root, index)
+                except OSError:
+                    break
+                index += 1
+                try:
+                    with winreg.OpenKey(root, child_name, 0, winreg.KEY_READ) as child:
+                        name = str(winreg.QueryValueEx(child, "DisplayName")[0])
+                        values = {"display_name": name}
+                        for value_name, key in (
+                            ("DisplayVersion", "version"),
+                            ("InstallLocation", "install_location"),
+                        ):
+                            try:
+                                values[key] = str(winreg.QueryValueEx(child, value_name)[0])
+                            except OSError:
+                                values[key] = ""
+                except OSError:
+                    continue
+                if "cst studio suite" in name.lower() and values not in products:
+                    products.append(values)
+    return products
+
+
+def classify_cst_edition(products: list[dict[str, str]]) -> str:
+    """Return ``learning_edition``, ``full_edition``, ``mixed`` or ``not_installed``."""
+    if not products:
+        return "not_installed"
+    learning = [
+        any(marker in p.get("display_name", "").lower() for marker in _LEARNING_EDITION_MARKERS)
+        for p in products
+    ]
+    if all(learning):
+        return "learning_edition"
+    return "mixed" if any(learning) else "full_edition"
+
 
 def default_output_dir() -> Path:
     """Use the checkout output folder, with a per-user installed fallback."""
@@ -58,7 +257,20 @@ class CSTBridge:
         progid: str | None = None,
         output_dir: str | Path | None = None,
     ) -> None:
-        self.progid = progid or os.getenv("PROMPT2CST_CST_PROGID", DEFAULT_PROGID)
+        configured_progid = os.getenv("PROMPT2CST_CST_PROGID")
+        self.progid_resolution: list[dict[str, str]] = []
+        if progid:
+            self.progid, self.progid_source = progid, "argument"
+        elif configured_progid:
+            self.progid, self.progid_source = configured_progid, "environment"
+        else:
+            try:
+                self.progid, self.progid_source = resolve_cst_progid(trace=self.progid_resolution)
+            except Exception as exc:  # resolution is advisory; fall back to the default name
+                self.progid, self.progid_source = DEFAULT_PROGID, "default"
+                self.progid_resolution.append(
+                    {"progid": DEFAULT_PROGID, "outcome": "resolution_error", "detail": f"{type(exc).__name__}: {exc}"}
+                )
         configured_output = output_dir or os.getenv(
             "PROMPT2CST_OUTPUT_DIR", DEFAULT_OUTPUT_DIR
         )
@@ -89,8 +301,35 @@ class CSTBridge:
             "connection_tested": False,
             "connected": False,
             "progid": self.progid,
+            "progid_source": self.progid_source,
+            "progid_resolution": list(self.progid_resolution),
             "output_directory": str(self.output_dir),
         }
+        try:
+            result["process_elevated"] = is_process_elevated()
+        except Exception:  # advisory only
+            result["process_elevated"] = None
+        if not registered:
+            try:
+                per_user = per_user_cst_registration()
+            except Exception:  # advisory only
+                per_user = None
+            if per_user:
+                result["per_user_registration"] = per_user
+                if result["process_elevated"]:
+                    result["elevated_hides_per_user_registration"] = True
+                    result["error"] = (
+                        f"CST is registered per user as {per_user!r}, but this process is elevated "
+                        "(Administrator) and Windows hides per-user COM registrations from elevated "
+                        "processes. Run Prompt2CST from a non-elevated terminal."
+                    )
+        try:
+            products = detect_installed_cst_products()
+            result["installed_products"] = products
+            result["edition"] = classify_cst_edition(products)
+        except Exception as exc:  # detection is advisory; never block status
+            result["edition"] = "unknown"
+            result["edition_detection_error"] = f"{type(exc).__name__}: {exc}"
 
         if test_connection and registered:
             try:
@@ -499,8 +738,22 @@ class CSTBridge:
             ],
         }
 
-    def run_solver(self, project_path: str | Path) -> dict:
-        """Open a CST project and trigger the transient solver."""
+    def run_solver(
+        self,
+        project_path: str | Path,
+        solver_type: str = "time_domain",
+    ) -> dict:
+        """Open a CST project and start the configured HF solver.
+
+        ``time_domain`` uses ``Solver().Start()``, the transient path proven on
+        CST 2026 in this repository.  ``frequency_domain`` uses the CST VBA
+        ``FDSolver`` object via ``FDSolver().Start()``; that COM call has not
+        yet been confirmed on a live CST 2026 installation and is reported as
+        such.  The raw return value of ``Start`` is recorded, not interpreted.
+        """
+        if solver_type not in SOLVER_APIS:
+            raise ValueError(f"Unsupported solver_type: {solver_type}")
+        accessor, live_verified = SOLVER_APIS[solver_type]
         path = Path(project_path).resolve()
         if not path.exists():
             raise FileNotFoundError(f"Project not found: {path}")
@@ -510,21 +763,29 @@ class CSTBridge:
                 "status": "mock",
                 "message": "CST COM solver execution requires Windows with CST installed.",
                 "project_path": str(path),
+                "solver_type": solver_type,
             }
 
+        started = time.monotonic()
         with self._application() as app:
             # CST Studio Suite 2026 exposes OpenFile and Active3D() on its
             # IApplication COM interface.  OpenDocument is not a CST method.
             app.OpenFile(str(path))
             project = app.Active3D()
-            solver = project.Solver()
-            solver.Start()
+            # No fallback: if the selected solver API fails, the error propagates.
+            solver = getattr(project, accessor)()
+            start_return = solver.Start()
             project.Save()
 
         return {
             "status": "completed",
             "project_path": str(path),
             "solver_run": True,
+            "solver_type": solver_type,
+            "solver_api": f"{accessor}.Start",
+            "solver_api_live_verified": live_verified,
+            "start_return": start_return if isinstance(start_return, (bool, int, float, str)) else repr(start_return),
+            "elapsed_seconds": round(time.monotonic() - started, 3),
         }
 
     def update_parameters(
@@ -657,6 +918,15 @@ End Sub
             mcs_file = out_dir / f"{result_stem}_export.mcs"
             mcs_file.write_text(export_vba, encoding="utf-8")
 
+            # Exports left by an earlier run must never be mistaken for this
+            # export: a target counts only if it is new or was rewritten.
+            # The content hash makes a rewrite detectable even when it keeps
+            # the size and lands in the same filesystem timestamp tick.
+            before = {
+                target: _export_fingerprint(target)
+                for target in (s11_txt, s11_s1p)
+                if target.exists()
+            }
             self._trace_com("ExtractResults.Dispatch", "started", project_path=str(path), artifact_tag=safe_tag)
             with self._application() as app:
                 self._trace_com("ExtractResults.Dispatch", "completed", project_path=str(path), artifact_tag=safe_tag)
@@ -667,14 +937,28 @@ End Sub
                 self._trace_com("ExtractResults.RunScript", "started", project_path=str(path), artifact_tag=safe_tag)
                 project.RunScript(str(mcs_file.resolve()))
                 self._trace_com("ExtractResults.RunScript", "completed", project_path=str(path), artifact_tag=safe_tag)
-            s11_points = parse_cst_ascii_curve(s11_txt) if s11_txt.exists() else []
-            touchstone = parse_touchstone_s1p(s11_s1p) if s11_s1p.exists() else []
+            def fresh(target: Path) -> bool:
+                if not target.exists():
+                    return False
+                return before.get(target) != _export_fingerprint(target)
+
+            stale = [str(t) for t in (s11_txt, s11_s1p) if t.exists() and not fresh(t)]
+            ascii_curve = (
+                read_cst_ascii_curve(s11_txt)
+                if fresh(s11_txt)
+                else {"points": [], "value_label": None, "value_is_db": False}
+            )
+            s11_points = list(ascii_curve["points"])  # type: ignore[arg-type]
+            touchstone = parse_touchstone_s1p(s11_s1p) if fresh(s11_s1p) else []
             raw_extracted = {
                 "source": "CST 2026 1D Results/S-Parameters/S1,1",
                 "ascii_s11_db": s11_points,
+                "ascii_value_label": ascii_curve["value_label"],
+                "ascii_value_is_db": ascii_curve["value_is_db"],
                 "touchstone_s11": touchstone,
                 "ascii_path": str(s11_txt),
                 "touchstone_path": str(s11_s1p),
+                "stale_exports_ignored": stale,
             }
             # Persist unmodified exported samples before deriving any metric.
             raw_json.write_text(json.dumps(raw_extracted, indent=2), encoding="utf-8")
@@ -894,27 +1178,75 @@ End Sub
             pythoncom.CoUninitialize()
 
 
-def parse_cst_ascii_curve(path: str | Path) -> list[dict[str, float]]:
-    """Read a CST ASCIIExport two-column 1D curve without inventing values."""
+def _export_fingerprint(path: Path) -> tuple[int, int, str]:
+    """(mtime_ns, size, sha256) of an export file, used to detect a fresh write."""
+    stat = path.stat()
+    return stat.st_mtime_ns, stat.st_size, hashlib.sha256(path.read_bytes()).hexdigest()
 
+
+class CSTExportError(ValueError):
+    """Raised for malformed, non-finite or unsupported CST result exports."""
+
+
+_ASCII_HEADER = re.compile(r"Frequency\s*/\s*([A-Za-z]+)\s*(.*)$")
+
+
+def read_cst_ascii_curve(path: str | Path) -> dict[str, object]:
+    """Parse a CST ``ASCIIExport`` two-column 1D curve with its header metadata.
+
+    Returns ``{"points", "frequency_unit", "value_label", "value_is_db"}``.
+    Non-finite values, numeric rows with an unexpected column count, decreasing
+    or repeated frequencies, a missing frequency-unit header and repeated
+    curve blocks raise ``CSTExportError``; nothing is skipped silently except
+    blank lines, separators and text rows.
+    """
     source = Path(path)
     header = ""
+    value_label = ""
     points: list[dict[str, float]] = []
-    for line in source.read_text(encoding="utf-8", errors="ignore").splitlines():
-        stripped = line.strip()
-        if "Frequency /" in stripped:
-            header = stripped
+    for line_no, line in enumerate(source.read_text(encoding="utf-8", errors="ignore").splitlines(), 1):
+        stripped = line.strip().lstrip("#").replace('"', " ").strip()
+        if not stripped or set(stripped) <= set("-="):
+            continue
+        match = _ASCII_HEADER.search(stripped)
+        if match:
+            if points:
+                raise CSTExportError(f"{source}: multiple curve blocks (second header at line {line_no})")
+            header = match.group(1)
+            value_label = match.group(2).strip()
             continue
         fields = stripped.split()
-        if len(fields) != 2:
-            continue
         try:
-            frequency = float(fields[0])
-            value = float(fields[1])
+            numbers = [float(item) for item in fields]
         except ValueError:
-            continue
-        points.append({"frequency_ghz": _frequency_to_ghz(frequency, header), "value": value})
-    return points
+            try:
+                float(fields[0])
+            except ValueError:
+                continue  # descriptive text row
+            raise CSTExportError(f"{source}: malformed numeric row at line {line_no}") from None
+        if len(numbers) != 2:
+            raise CSTExportError(
+                f"{source}: line {line_no} has {len(numbers)} numeric columns; expected 2"
+            )
+        if not all(math.isfinite(x) for x in numbers):
+            raise CSTExportError(f"{source}: non-finite value at line {line_no}")
+        if not header:
+            raise CSTExportError(f"{source}: data before a 'Frequency / <unit>' header")
+        frequency = _frequency_to_ghz(numbers[0], header)
+        if points and frequency <= points[-1]["frequency_ghz"]:
+            raise CSTExportError(f"{source}: frequencies not strictly increasing at line {line_no}")
+        points.append({"frequency_ghz": frequency, "value": numbers[1]})
+    return {
+        "points": points,
+        "frequency_unit": header or None,
+        "value_label": value_label or None,
+        "value_is_db": "db" in value_label.lower(),
+    }
+
+
+def parse_cst_ascii_curve(path: str | Path) -> list[dict[str, float]]:
+    """Read a CST ASCIIExport two-column 1D curve without inventing values."""
+    return list(read_cst_ascii_curve(path)["points"])  # type: ignore[arg-type]
 
 
 def _extraction_summary(response: dict) -> dict:
@@ -947,47 +1279,93 @@ def _extraction_summary(response: dict) -> dict:
     }
 
 
-def parse_touchstone_s1p(path: str | Path) -> list[dict[str, float]]:
-    """Read a one-port Touchstone file exported by CST in MA, DB, or RI form."""
+_TOUCHSTONE_UNITS = {"hz", "khz", "mhz", "ghz"}
+_TOUCHSTONE_FORMATS = {"ma", "db", "ri"}
+_TOUCHSTONE_PARAMETERS = {"s", "y", "z", "g", "h"}
 
+
+def parse_touchstone_s1p(path: str | Path) -> list[dict[str, float]]:
+    """Read a one-port Touchstone (v1 or v2) S-parameter file in MA, DB or RI form.
+
+    The option line is parsed by token (``# <unit> S <format> R <z0>`` in any
+    order, defaults GHz/S/MA/50 ohm); only the first option line counts.  A
+    v2 ``[Reference]`` keyword overrides ``R``.  Non-S data, multi-port files,
+    malformed or non-finite rows, non-positive reference impedance and
+    non-increasing frequencies raise ``CSTExportError``.
+    """
     frequency_unit = "ghz"
     data_format = "ma"
     reference_impedance = 50.0
+    option_seen = False
     points: list[dict[str, float]] = []
-    for line in Path(path).read_text(encoding="utf-8", errors="ignore").splitlines():
-        stripped = line.strip()
-        if not stripped or stripped.startswith("!"):
+    source = Path(path)
+    for line_no, line in enumerate(source.read_text(encoding="utf-8", errors="ignore").splitlines(), 1):
+        stripped = line.split("!", 1)[0].strip()
+        if not stripped:
             continue
         if stripped.startswith("#"):
+            if option_seen:
+                continue
+            option_seen = True
             tokens = stripped[1:].lower().split()
-            if tokens:
-                frequency_unit = tokens[0]
-            if len(tokens) >= 3:
-                data_format = tokens[2]
-            if "r" in tokens:
-                index = tokens.index("r")
-                if index + 1 < len(tokens):
-                    reference_impedance = float(tokens[index + 1])
+            index = 0
+            while index < len(tokens):
+                token = tokens[index]
+                if token in _TOUCHSTONE_UNITS:
+                    frequency_unit = token
+                elif token in _TOUCHSTONE_FORMATS:
+                    data_format = token
+                elif token in _TOUCHSTONE_PARAMETERS:
+                    if token != "s":
+                        raise CSTExportError(f"{source}: Touchstone parameter type {token.upper()} is not S")
+                elif token == "r" and index + 1 < len(tokens):
+                    index += 1
+                    try:
+                        reference_impedance = float(tokens[index])
+                    except ValueError as exc:
+                        raise CSTExportError(f"{source}: invalid reference impedance {tokens[index]!r}") from exc
+                else:
+                    raise CSTExportError(f"{source}: unsupported Touchstone option {token!r}")
+                index += 1
             continue
+        if stripped.startswith("["):
+            keyword, _, rest = stripped.partition("]")
+            keyword = keyword[1:].strip().lower()
+            if keyword == "reference":
+                try:
+                    reference_impedance = float(rest.split()[0])
+                except (IndexError, ValueError) as exc:
+                    raise CSTExportError(f"{source}: invalid [Reference] at line {line_no}") from exc
+            elif keyword == "number of ports" and rest.strip() not in {"1"}:
+                raise CSTExportError(f"{source}: only one-port Touchstone files are supported")
+            continue
+        if not (math.isfinite(reference_impedance) and reference_impedance > 0):
+            raise CSTExportError(f"{source}: reference impedance must be positive and finite")
         fields = stripped.split()
-        if len(fields) != 3:
-            continue
         try:
-            frequency, first, second = (float(item) for item in fields)
-        except ValueError:
-            continue
+            numbers = [float(item) for item in fields]
+        except ValueError as exc:
+            raise CSTExportError(f"{source}: malformed data row at line {line_no}") from exc
+        if len(numbers) != 3:
+            raise CSTExportError(
+                f"{source}: line {line_no} has {len(numbers)} values; a one-port row needs 3"
+            )
+        if not all(math.isfinite(x) for x in numbers):
+            raise CSTExportError(f"{source}: non-finite value at line {line_no}")
+        frequency, first, second = numbers
         if data_format == "ma":
             gamma = first * complex(math.cos(math.radians(second)), math.sin(math.radians(second)))
         elif data_format == "db":
             magnitude = 10 ** (first / 20.0)
             gamma = magnitude * complex(math.cos(math.radians(second)), math.sin(math.radians(second)))
-        elif data_format == "ri":
-            gamma = complex(first, second)
         else:
-            raise ValueError(f"Unsupported Touchstone data format: {data_format}")
+            gamma = complex(first, second)
+        frequency_ghz = _frequency_to_ghz(frequency, frequency_unit)
+        if points and frequency_ghz <= points[-1]["frequency_ghz"]:
+            raise CSTExportError(f"{source}: frequencies not strictly increasing at line {line_no}")
         points.append(
             {
-                "frequency_ghz": _frequency_to_ghz(frequency, frequency_unit),
+                "frequency_ghz": frequency_ghz,
                 "gamma_re": gamma.real,
                 "gamma_im": gamma.imag,
                 "reference_impedance_ohm": reference_impedance,
