@@ -152,7 +152,7 @@ PCE yield estimation. Medians over several seeds, budget-matched.
 |------|------|------|
 | 0 | Targeted novelty search: sim-to-real antenna, domain randomization EM design, in-context / PFN optimization in electromagnetics, learned space mapping, cost-aware / batch BO for antennas, yield-driven / tolerance-aware antenna design | No |
 | 1 | Analytic patch simulator; measure its error against the existing CST runs. **Done 2026-12-12:** [analytic-patch-model.md](analytic-patch-model.md). Resonance +3.6 to +4.8 %, feed R about +20 %, systematic; only 1 CST design available | No |
-| 2 | Gap-randomization family and tolerance sampler, ranges calibrated to step 1 | No |
+| 2 | Gap-randomization family and tolerance sampler, ranges calibrated to step 1. **Done 2026-12-12:** [gap-randomization.md](gap-randomization.md). `gap_prior_v1` covers 10/10 reference cases (5 designs), a narrow identity prior 0/10; calibration, not an independent test | No |
 | 3 | Small synthetic trajectory batch and tiny model; show in-context adaptation and robust-mode yield prediction on held-out simulated gaps | No |
 | 4 | Candidate selector and conformal calibration, tested on synthetic data | No |
 | 5 | Approval-gated CST batches: calibration set, then H1–H5 evaluation | Yes, with approval |

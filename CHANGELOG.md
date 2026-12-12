@@ -4,6 +4,12 @@ All notable Prompt2CST changes are documented here.
 
 ## Unreleased
 
+- 2026-12-12: Research step 2: gap-randomization prior `gap_prior_v1`,
+  coverage check with held-out metrics and the read-only `gap-coverage`
+  command, and the build-tolerance sampler with analytic Monte Carlo yield
+  (`learning/randomization.py`, `docs/gap-randomization.md`). The analytic
+  model now exposes `patch_core` with a continuous matched point.
+
 - 2026-12-12: Added the research proposal (`docs/research-proposal.md`) with
   its step-0 novelty check, and step 1: a deterministic analytic probe-fed patch
   model (`learning/analytic_patch.py`), the read-only `analytic-gap` command

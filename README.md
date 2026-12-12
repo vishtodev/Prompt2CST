@@ -38,6 +38,7 @@ executable.
 | Solver-agnostic S11 / Zin / VSWR metrics (`rf_metrics.py`) | Working, tested against real CST exports |
 | Training-record schema v1, physics normalizer, `dataset-export` (`learning/`) | Working; 6 CST simulations of 1 design exported |
 | Analytic patch model and measured model–CST gap (`learning/analytic_patch.py`, `analytic-gap`) | Working; gap measured on 1 CST and 4 openEMS designs: [docs/analytic-patch-model.md](docs/analytic-patch-model.md) |
+| Gap-randomization prior, coverage check and build-tolerance sampler (`learning/randomization.py`, `gap-coverage`) | Working; prior covers 10/10 existing cases: [docs/gap-randomization.md](docs/gap-randomization.md) |
 | Batch CST data generation for training | **Not built yet**: see [docs/data-preparation.md](docs/data-preparation.md) |
 | Antenna-design model | **Not trained yet** |
 | openEMS FDTD backend | Working on hosts with openEMS; produced the frozen `cand_005` baseline |
@@ -84,6 +85,7 @@ Learning Edition limits: at most 100,000 mesh cells, and history is stored scram
 | `cst-mesh-study-report --study-dir …` | Re-renders a finished study's report | No |
 | `dataset-export` | Converts existing CST run records into versioned JSONL training records | No |
 | `analytic-gap` | Compares the analytic patch model with exported CST records and openEMS runs | No |
+| `gap-coverage` | Checks that the gap-randomization prior covers existing CST/openEMS results | No |
 
 Run any command with `.\.venv\Scripts\python.exe -m prompt2cst.cli <command> --help`.
 
@@ -99,7 +101,7 @@ src/prompt2cst/
   cst_validation.py, cst_mesh_study.py            # approval-gated CST runs and studies
   rf_metrics.py                                   # sampled S11 metrics shared by CST and openEMS
   learning/                                       # training-record schema, normalizer, converter,
-                                                  # analytic patch model and gap measurement
+                                                  # analytic patch model, gap measurement, gap prior
   openems_backend.py                              # openEMS FDTD backend (baseline)
   agent_runtime/, optimizer/, gui.py, qml/        # agent loop, optimizers, desktop app
 docs/                                             # see the documentation index below

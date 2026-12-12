@@ -29,7 +29,7 @@ from .schema import PatchGeometryMM, Substrate
 GAP_REPORT_VERSION = "1.0"
 REFERENCE_PORT_IMPEDANCE_OHM = 50.0
 _METRIC_KEYS = ("resonance_ghz", "s11_min_db", "zin_at_resonance_real_ohm", "zin_at_resonance_imag_ohm",
-                "bandwidth_10db_mhz")
+                "bandwidth_10db_mhz", "s11_at_f0_db")
 
 
 def cases_from_cst_records(records_path: str | Path) -> list[dict[str, Any]]:
@@ -59,6 +59,7 @@ def cases_from_cst_records(records_path: str | Path) -> list[dict[str, Any]]:
                 "zin_at_resonance_real_ohm": zin[0],
                 "zin_at_resonance_imag_ohm": zin[1],
                 "bandwidth_10db_mhz": result.get("bandwidth_containing_f0_mhz"),
+                "s11_at_f0_db": result.get("s11_at_f0_db"),
             },
         })
     return cases

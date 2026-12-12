@@ -359,6 +359,22 @@ def create_parser() -> argparse.ArgumentParser:
     analytic_gap_parser.add_argument("--name", default=None,
                                      help="New report folder name (default: analytic_gap_<UTC timestamp>)")
 
+    gap_coverage_parser = subparsers.add_parser(
+        "gap-coverage",
+        help="Check that the gap-randomization prior covers existing CST/openEMS results (read-only, no CST)",
+    )
+    gap_coverage_parser.add_argument("--cst-records", default=None,
+                                     help="records.jsonl written by dataset-export")
+    gap_coverage_parser.add_argument("--openems-candidates", default=None,
+                                     help="Folder of openEMS candidate folders (openems_plan.json + results.json)")
+    gap_coverage_parser.add_argument("--f0-ghz", type=float, default=2.45,
+                                     help="Design frequency for openEMS cases (CST cases use their spec)")
+    gap_coverage_parser.add_argument("--samples", type=int, default=400, help="Prior samples per case")
+    gap_coverage_parser.add_argument("--seed", type=int, default=0)
+    gap_coverage_parser.add_argument("--out-dir", default="outputs/gap_coverage")
+    gap_coverage_parser.add_argument("--name", default=None,
+                                     help="New report folder name (default: gap_coverage_<UTC timestamp>)")
+
     pifa_sweep_parser = subparsers.add_parser(
         "cst-pifa-impedance-optimize",
         help="Run or resume the CST-only feed-offset impedance sweep",
@@ -848,6 +864,27 @@ def main(args: list[str] | None = None) -> int:
             path = write_gap_report(report, parsed.out_dir, parsed.name)
         except (OSError, KeyError, ValueError, ValidationSetupError) as exc:
             print(f"Cannot measure gap: {type(exc).__name__}: {exc}", file=sys.stderr)
+            return 1
+        print(json.dumps({"report": str(path), "summary": report["summary"]}, indent=2))
+        return 0
+
+    if parsed.command == "gap-coverage":
+        from .learning.gap import cases_from_cst_records, cases_from_openems
+        from .learning.randomization import check_coverage, write_coverage_report
+
+        if not parsed.cst_records and not parsed.openems_candidates:
+            print("Cannot check coverage: give --cst-records and/or --openems-candidates", file=sys.stderr)
+            return 1
+        try:
+            cases = []
+            if parsed.cst_records:
+                cases += cases_from_cst_records(parsed.cst_records)
+            if parsed.openems_candidates:
+                cases += cases_from_openems(parsed.openems_candidates, parsed.f0_ghz)
+            report = check_coverage(cases, samples=parsed.samples, seed=parsed.seed)
+            path = write_coverage_report(report, parsed.out_dir, parsed.name)
+        except (OSError, KeyError, ValueError, ValidationSetupError) as exc:
+            print(f"Cannot check coverage: {type(exc).__name__}: {exc}", file=sys.stderr)
             return 1
         print(json.dumps({"report": str(path), "summary": report["summary"]}, indent=2))
         return 0
