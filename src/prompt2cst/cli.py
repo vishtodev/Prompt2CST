@@ -345,6 +345,20 @@ def create_parser() -> argparse.ArgumentParser:
     dataset_export_parser.add_argument("--name", default=None,
                                        help="New export folder name (default: cst_patch_v1_<UTC timestamp>)")
 
+    analytic_gap_parser = subparsers.add_parser(
+        "analytic-gap",
+        help="Measure the analytic patch model against existing CST records and openEMS runs (read-only, no CST)",
+    )
+    analytic_gap_parser.add_argument("--cst-records", default=None,
+                                     help="records.jsonl written by dataset-export")
+    analytic_gap_parser.add_argument("--openems-candidates", default=None,
+                                     help="Folder of openEMS candidate folders (openems_plan.json + results.json)")
+    analytic_gap_parser.add_argument("--f0-ghz", type=float, default=2.45,
+                                     help="Design frequency for openEMS cases (CST cases use their spec)")
+    analytic_gap_parser.add_argument("--out-dir", default="outputs/analytic_gap")
+    analytic_gap_parser.add_argument("--name", default=None,
+                                     help="New report folder name (default: analytic_gap_<UTC timestamp>)")
+
     pifa_sweep_parser = subparsers.add_parser(
         "cst-pifa-impedance-optimize",
         help="Run or resume the CST-only feed-offset impedance sweep",
@@ -821,6 +835,21 @@ def main(args: list[str] | None = None) -> int:
             print(f"Cannot export dataset: {type(exc).__name__}: {exc}", file=sys.stderr)
             return 1
         print(json.dumps(summary, indent=2))
+        return 0
+
+    if parsed.command == "analytic-gap":
+        from .learning.gap import measure_gap, write_gap_report
+
+        if not parsed.cst_records and not parsed.openems_candidates:
+            print("Cannot measure gap: give --cst-records and/or --openems-candidates", file=sys.stderr)
+            return 1
+        try:
+            report = measure_gap(parsed.cst_records, parsed.openems_candidates, parsed.f0_ghz)
+            path = write_gap_report(report, parsed.out_dir, parsed.name)
+        except (OSError, KeyError, ValueError, ValidationSetupError) as exc:
+            print(f"Cannot measure gap: {type(exc).__name__}: {exc}", file=sys.stderr)
+            return 1
+        print(json.dumps({"report": str(path), "summary": report["summary"]}, indent=2))
         return 0
 
     if parsed.command == "cst-pifa-impedance-link":

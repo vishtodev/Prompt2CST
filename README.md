@@ -37,6 +37,7 @@ executable.
 | CST mesh-convergence study (5 levels) | Done: [docs/cst_mesh_convergence_cand_005.md](docs/cst_mesh_convergence_cand_005.md) |
 | Solver-agnostic S11 / Zin / VSWR metrics (`rf_metrics.py`) | Working, tested against real CST exports |
 | Training-record schema v1, physics normalizer, `dataset-export` (`learning/`) | Working; 6 CST simulations of 1 design exported |
+| Analytic patch model and measured model–CST gap (`learning/analytic_patch.py`, `analytic-gap`) | Working; gap measured on 1 CST and 4 openEMS designs: [docs/analytic-patch-model.md](docs/analytic-patch-model.md) |
 | Batch CST data generation for training | **Not built yet**: see [docs/data-preparation.md](docs/data-preparation.md) |
 | Antenna-design model | **Not trained yet** |
 | openEMS FDTD backend | Working on hosts with openEMS; produced the frozen `cand_005` baseline |
@@ -82,6 +83,7 @@ Learning Edition limits: at most 100,000 mesh cells, and history is stored scram
 | `cst-mesh-study-plan` / `cst-mesh-study-run --manifest-sha256 … --approve` | Approval-gated batch of mesh levels | Run only |
 | `cst-mesh-study-report --study-dir …` | Re-renders a finished study's report | No |
 | `dataset-export` | Converts existing CST run records into versioned JSONL training records | No |
+| `analytic-gap` | Compares the analytic patch model with exported CST records and openEMS runs | No |
 
 Run any command with `.\.venv\Scripts\python.exe -m prompt2cst.cli <command> --help`.
 
@@ -96,7 +98,8 @@ src/prompt2cst/
   probe_fed_patch.py                              # probe-fed patch DesignIR builder
   cst_validation.py, cst_mesh_study.py            # approval-gated CST runs and studies
   rf_metrics.py                                   # sampled S11 metrics shared by CST and openEMS
-  learning/                                       # training-record schema, normalizer, converter
+  learning/                                       # training-record schema, normalizer, converter,
+                                                  # analytic patch model and gap measurement
   openems_backend.py                              # openEMS FDTD backend (baseline)
   agent_runtime/, optimizer/, gui.py, qml/        # agent loop, optimizers, desktop app
 docs/                                             # see the documentation index below

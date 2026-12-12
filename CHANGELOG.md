@@ -4,6 +4,12 @@ All notable Prompt2CST changes are documented here.
 
 ## Unreleased
 
+- 2026-12-12: Added the research proposal (`docs/research-proposal.md`) with
+  its step-0 novelty check, and step 1: a deterministic analytic probe-fed patch
+  model (`learning/analytic_patch.py`), the read-only `analytic-gap` command
+  (`learning/gap.py`) and `docs/analytic-patch-model.md` with the measured
+  model–CST/openEMS gap.
+
 - 2026-12-08: Refocused the repository on the CST antenna-design model.
   Added the training-record schema v1, physics normalizer and `dataset-export`,
   the approval-gated CST mesh-convergence study, and the first CST run of the
